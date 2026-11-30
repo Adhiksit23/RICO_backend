@@ -147,6 +147,8 @@ class HourlyRecipeMismatchRow(BaseModel):
     mismatched_shots: int
     mismatch_rate_pct: float
     deviated_parameters_count: int
+    lower_mismatches: List[str] = Field(default_factory=list)
+    upper_mismatches: List[str] = Field(default_factory=list)
     deviated_parameters: List[str] = Field(default_factory=list)
     status: str = "COMPLIANT"
 
@@ -1059,34 +1061,42 @@ def fetch_hourly_recipe_mismatches(
                 if key not in hourly_buckets:
                     hourly_buckets[key] = {
                         "total_shots": tot_shots,
+                        "lower_deviations": [],
+                        "upper_deviations": [],
                         "deviations": [],
                     }
                 else:
                     hourly_buckets[key]["total_shots"] = max(hourly_buckets[key]["total_shots"], tot_shots)
 
-                # Check if set baseline or tolerances differ from suggested prescription
-                has_dev = False
-                dev_text = ""
+                # Check Lower tolerance deviation vs AI prescription
+                if set_l is not None and sug_l is not None:
+                    diff_pct_l = ((set_l - sug_l) / abs(sug_l) * 100.0) if sug_l != 0 else (100.0 if set_l != 0 else 0.0)
+                    if abs(diff_pct_l) >= 15.0 or (sug_l != 0 and set_l == 0):
+                        l_txt = f"{param_name}: Set {set_l:.2f} vs Sug {sug_l:.2f} ({diff_pct_l:+.1f}%)"
+                        if l_txt not in hourly_buckets[key]["lower_deviations"]:
+                            hourly_buckets[key]["lower_deviations"].append(l_txt)
+                            hourly_buckets[key]["deviations"].append(f"Lower {l_txt}")
 
-                if set_b is not None and sug_b is not None and sug_b != 0:
-                    diff_pct = ((set_b - sug_b) / abs(sug_b)) * 100.0
-                    if abs(diff_pct) >= 5.0:
-                        has_dev = True
-                        dev_text = f"{param_name}: Set {set_b:.1f} vs Sug {sug_b:.1f} ({diff_pct:+.1f}%)"
-                elif set_l is not None and sug_l is not None and sug_l != 0:
-                    diff_pct = ((set_l - sug_l) / abs(sug_l)) * 100.0
-                    if abs(diff_pct) >= 10.0:
-                        has_dev = True
-                        dev_text = f"{param_name} Low: Set {set_l:.1f} vs Sug {sug_l:.1f} ({diff_pct:+.1f}%)"
-
-                if has_dev and dev_text:
-                    hourly_buckets[key]["deviations"].append(dev_text)
+                # Check Upper tolerance deviation vs AI prescription
+                if set_u is not None and sug_u is not None:
+                    diff_pct_u = ((set_u - sug_u) / abs(sug_u) * 100.0) if sug_u != 0 else (100.0 if set_u != 0 else 0.0)
+                    if abs(diff_pct_u) >= 15.0 or (sug_u != 0 and set_u == 0):
+                        u_txt = f"{param_name}: Set {set_u:.2f} vs Sug {sug_u:.2f} ({diff_pct_u:+.1f}%)"
+                        if u_txt not in hourly_buckets[key]["upper_deviations"]:
+                            hourly_buckets[key]["upper_deviations"].append(u_txt)
+                            hourly_buckets[key]["deviations"].append(f"Upper {u_txt}")
 
             res: List[HourlyRecipeMismatchRow] = []
             for (m_date, m_hour, m_mach, m_die), data in hourly_buckets.items():
                 h_win = f"{m_hour:02d}:00 - {(m_hour + 1) % 24:02d}:00"
-                devs = data["deviations"]
-                dev_count = len(devs)
+                l_devs = data["lower_deviations"]
+                u_devs = data["upper_deviations"]
+                all_devs = data["deviations"]
+                unique_param_names = set(
+                    [x.split(":")[0].strip() for x in l_devs] +
+                    [x.split(":")[0].strip() for x in u_devs]
+                )
+                dev_count = len(unique_param_names)
                 tot = data["total_shots"]
                 mismatched_shots = tot if dev_count > 0 else 0
                 rate = 100.0 if dev_count > 0 else 0.0
@@ -1102,7 +1112,9 @@ def fetch_hourly_recipe_mismatches(
                         mismatched_shots=mismatched_shots,
                         mismatch_rate_pct=rate,
                         deviated_parameters_count=dev_count,
-                        deviated_parameters=devs,
+                        lower_mismatches=l_devs,
+                        upper_mismatches=u_devs,
+                        deviated_parameters=all_devs,
                         status=status_label,
                     )
                 )
@@ -1887,13 +1899,13 @@ def generate_report_excel_workbook(
     ws4["A2"].alignment = align_center
 
     # ─── SECTION 1: RECIPE COMPLIANCE (SUGGESTED VS SET) ─────────────────
-    ws4.merge_cells("A4:J4")
+    ws4.merge_cells("A4:K4")
     ws4["A4"] = "SECTION 1: RECIPE COMPLIANCE (SUGGESTED PRESCRIPTION VS. MACHINE SETPOINTS)"
     ws4["A4"].fill = fill_recipe_header
     ws4["A4"].font = font_top_header
     ws4["A4"].alignment = align_center
 
-    ws4.merge_cells("A5:J5")
+    ws4.merge_cells("A5:K5")
     ws4["A5"] = "Shift Audit: Tracks when operator machine console setpoints deviated from Neuriot AI calibrated recipe"
     ws4["A5"].fill = fill_recipe_sub
     ws4["A5"].font = Font(name=font_family, size=9, italic=True, color="E8DAEF")
@@ -1908,7 +1920,8 @@ def generate_report_excel_workbook(
         "Deviated Shots",
         "Deviation Rate %",
         "Deviated Params",
-        "Specific Parameter Deviations (Set vs Suggested)",
+        "Lower Limit Mismatches (Δ Lower)",
+        "Upper Limit Mismatches (Δ Upper)",
         "Recipe Compliance Status",
     ]
     for col_idx, h_text in enumerate(headers_sec1, 1):
@@ -1920,7 +1933,7 @@ def generate_report_excel_workbook(
 
     r_idx4 = 7
     if not recipe_hourly_rows:
-        ws4.merge_cells(f"A{r_idx4}:J{r_idx4}")
+        ws4.merge_cells(f"A{r_idx4}:K{r_idx4}")
         cell_empty = ws4[f"A{r_idx4}"]
         cell_empty.value = "No recipe deviation records found for this selection."
         cell_empty.font = font_sub_header
@@ -1928,7 +1941,8 @@ def generate_report_excel_workbook(
         r_idx4 += 1
     else:
         for rhr in recipe_hourly_rows:
-            dev_text = "; ".join(rhr.deviated_parameters) if rhr.deviated_parameters else "All parameters match suggested prescription"
+            lower_text = "; ".join(rhr.lower_mismatches) if rhr.lower_mismatches else "— (All in tolerance)"
+            upper_text = "; ".join(rhr.upper_mismatches) if rhr.upper_mismatches else "— (All in tolerance)"
             row_vals_sec1 = [
                 rhr.date,
                 rhr.hour_window,
@@ -1938,15 +1952,16 @@ def generate_report_excel_workbook(
                 rhr.mismatched_shots,
                 f"{rhr.mismatch_rate_pct}%",
                 rhr.deviated_parameters_count,
-                dev_text,
+                lower_text,
+                upper_text,
                 rhr.status,
             ]
             for c_idx, val in enumerate(row_vals_sec1, 1):
                 cell = ws4.cell(row=r_idx4, column=c_idx, value=val)
-                cell.font = font_data_bold if c_idx in [5, 6, 7, 8, 10] else font_data
-                cell.alignment = align_left if c_idx == 9 else align_center
+                cell.font = font_data_bold if c_idx in [5, 6, 7, 8, 11] else font_data
+                cell.alignment = align_left if c_idx in [9, 10] else align_center
                 cell.border = thin_border
-                if c_idx == 10:
+                if c_idx == 11:
                     cell.fill = fill_compliant if rhr.status == "COMPLIANT" else fill_deviation
                 elif r_idx4 % 2 == 0:
                     cell.fill = fill_zebra
@@ -1955,14 +1970,14 @@ def generate_report_excel_workbook(
     r_idx4 += 2  # Spacing
 
     # ─── SECTION 2: PROCESS STABILITY (ACTUAL VS RANGE) ──────────────────
-    ws4.merge_cells(f"A{r_idx4}:J{r_idx4}")
+    ws4.merge_cells(f"A{r_idx4}:K{r_idx4}")
     ws4[f"A{r_idx4}"] = "SECTION 2: PROCESS STABILITY (ACTUAL SENSOR DRIFT & DEFECT REJECTIONS)"
     ws4[f"A{r_idx4}"].fill = fill_oor_header
     ws4[f"A{r_idx4}"].font = font_top_header
     ws4[f"A{r_idx4}"].alignment = align_center
     r_idx4 += 1
 
-    ws4.merge_cells(f"A{r_idx4}:J{r_idx4}")
+    ws4.merge_cells(f"A{r_idx4}:K{r_idx4}")
     ws4[f"A{r_idx4}"] = "Shift Audit: Tracks physical parameter readings drifting out-of-range (≥1 OOR) and shop-floor rejections"
     ws4[f"A{r_idx4}"].fill = PatternFill(start_color="3D2314", end_color="3D2314", fill_type="solid")
     ws4[f"A{r_idx4}"].font = Font(name=font_family, size=9, italic=True, color="FADBD8")
@@ -1979,6 +1994,7 @@ def generate_report_excel_workbook(
         "Mismatch Rate %",
         "Recorded Rejections",
         "AI Predicted Defects",
+        "Out-of-Range Parameter Drift",
         "Process Health Status",
     ]
     for col_idx, h_text in enumerate(headers_sec2, 1):
@@ -1990,7 +2006,7 @@ def generate_report_excel_workbook(
     r_idx4 += 1
 
     if not hourly_rows:
-        ws4.merge_cells(f"A{r_idx4}:J{r_idx4}")
+        ws4.merge_cells(f"A{r_idx4}:K{r_idx4}")
         cell_empty2 = ws4[f"A{r_idx4}"]
         cell_empty2.value = "No process out-of-range records found for this selection."
         cell_empty2.font = font_sub_header
@@ -2003,6 +2019,7 @@ def generate_report_excel_workbook(
                 if hr.mismatch_rate_pct >= 15
                 else ("ELEVATED" if hr.mismatch_rate_pct > 0 else "NOMINAL")
             )
+            top_drift = hr.top_deviations if hr.top_deviations else ("Drift observed" if hr.mismatched_shots > 0 else "— (All nominal)")
             row_vals_sec2 = [
                 hr.date,
                 hr.hour_window,
@@ -2013,14 +2030,15 @@ def generate_report_excel_workbook(
                 f"{hr.mismatch_rate_pct}%",
                 hr.recorded_defects,
                 hr.predicted_defects,
+                top_drift,
                 health_label,
             ]
             for c_idx, val in enumerate(row_vals_sec2, 1):
                 cell = ws4.cell(row=r_idx4, column=c_idx, value=val)
-                cell.font = font_data_bold if c_idx in [5, 6, 7, 10] else font_data
-                cell.alignment = align_center
+                cell.font = font_data_bold if c_idx in [5, 6, 7, 11] else font_data
+                cell.alignment = align_left if c_idx == 10 else align_center
                 cell.border = thin_border
-                if c_idx == 10:
+                if c_idx == 11:
                     cell.fill = fill_compliant if health_label == "NOMINAL" else fill_deviation
                 elif r_idx4 % 2 == 0:
                     cell.fill = fill_zebra
@@ -2038,9 +2056,10 @@ def generate_report_excel_workbook(
         5: 14,  # Total Shots
         6: 28,  # Deviated / Out of range Shots
         7: 18,  # Mismatch / Deviation Rate %
-        8: 20,  # Deviated Params / Recorded Rejections
-        9: 46,  # Specific Deviations / AI Predicted
-        10: 24, # Status
+        8: 18,  # Deviated Params / Recorded Rejections
+        9: 45,  # Lower Limit Mismatches
+        10: 45, # Upper Limit Mismatches
+        11: 24, # Status
     }
     for c_idx, w in col_widths_s4.items():
         ws4.column_dimensions[get_column_letter(c_idx)].width = w
