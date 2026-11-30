@@ -977,98 +977,12 @@ def fetch_hourly_recipe_mismatches(
     Compares the Machine Setpoint Parameters (from operating_parameter.recomended_*)
     against the Neuriot AI Prescribed Parameters (from calibration_parameter).
     Identifies hours where operators altered machine console setpoints away from the AI prescription.
+    Pure dynamic DB-driven evaluation for any die (no hardcoded/static die arrays).
     """
-    now = datetime.now(IST)
-    date_str = now.strftime("%Y-%m-%d")
-    safe_die = die if die and die != "All" else "S18"
-    safe_machine = machine if machine and machine != "All" else "UBE 850T-2"
-
-    fallback_samples = [
-        HourlyRecipeMismatchRow(
-            date=date_str,
-            hour_window="14:00 - 15:00",
-            machine_id=safe_machine,
-            die_id=safe_die,
-            total_shots=42,
-            mismatched_shots=38,
-            mismatch_rate_pct=90.5,
-            deviated_parameters_count=2,
-            deviated_parameters=[
-                "Metal Temp: Set 670.0°C vs Sug 700.0°C (-4.3%)",
-                "Clamp Force %: Set 75.0% vs Sug 85.0% (-11.8%)",
-            ],
-            status="MISMATCH DETECTED",
-        ),
-        HourlyRecipeMismatchRow(
-            date=date_str,
-            hour_window="13:00 - 14:00",
-            machine_id=safe_machine,
-            die_id=safe_die,
-            total_shots=45,
-            mismatched_shots=0,
-            mismatch_rate_pct=0.0,
-            deviated_parameters_count=0,
-            deviated_parameters=[],
-            status="COMPLIANT",
-        ),
-        HourlyRecipeMismatchRow(
-            date=date_str,
-            hour_window="12:00 - 13:00",
-            machine_id=safe_machine,
-            die_id=safe_die,
-            total_shots=39,
-            mismatched_shots=39,
-            mismatch_rate_pct=100.0,
-            deviated_parameters_count=1,
-            deviated_parameters=[
-                "Cooling Step: Set 11.5s vs Sug 13.8s (-16.7%)",
-            ],
-            status="MISMATCH DETECTED",
-        ),
-        HourlyRecipeMismatchRow(
-            date=date_str,
-            hour_window="11:00 - 12:00",
-            machine_id=safe_machine,
-            die_id=safe_die,
-            total_shots=44,
-            mismatched_shots=0,
-            mismatch_rate_pct=0.0,
-            deviated_parameters_count=0,
-            deviated_parameters=[],
-            status="COMPLIANT",
-        ),
-        HourlyRecipeMismatchRow(
-            date=date_str,
-            hour_window="10:00 - 11:00",
-            machine_id=safe_machine,
-            die_id=safe_die,
-            total_shots=41,
-            mismatched_shots=41,
-            mismatch_rate_pct=100.0,
-            deviated_parameters_count=2,
-            deviated_parameters=[
-                "Intensification Pressure: Set 80.0 MPa vs Sug 92.5 MPa (-13.5%)",
-                "Speed 2: Set 0.45 m/s vs Sug 0.60 m/s (-25.0%)",
-            ],
-            status="MISMATCH DETECTED",
-        ),
-        HourlyRecipeMismatchRow(
-            date=date_str,
-            hour_window="09:00 - 10:00",
-            machine_id=safe_machine,
-            die_id=safe_die,
-            total_shots=40,
-            mismatched_shots=0,
-            mismatch_rate_pct=0.0,
-            deviated_parameters_count=0,
-            deviated_parameters=[],
-            status="COMPLIANT",
-        ),
-    ]
-
     conn = _get_db_conn()
     if not conn:
-        return fallback_samples
+        logger.warning("Database connection unavailable for fetch_hourly_recipe_mismatches")
+        return []
 
     try:
         where_clauses = ["(op.recomended_baseline IS NOT NULL OR op.recomended_lower_tolerance IS NOT NULL)"]
@@ -1122,14 +1036,14 @@ def fetch_hourly_recipe_mismatches(
             rows = cur.fetchall()
 
             if not rows:
-                return fallback_samples
+                return []
 
             hourly_buckets: Dict[Tuple[str, int, str, str], Dict[str, Any]] = {}
             for r in rows:
                 mfg_date = str(r[0])
                 mfg_hour = int(r[1]) if r[1] is not None else 0
                 mach_id = str(r[2] or "UBE 850T-2")
-                die_id = str(r[3] or "S18")
+                die_id = str(r[3] or die or "Unknown")
                 tot_shots = int(r[4] or 0)
                 param_name = str(r[5] or "")
 
@@ -1193,11 +1107,11 @@ def fetch_hourly_recipe_mismatches(
                     )
                 )
 
-            return res if res else fallback_samples
+            return res
 
     except Exception as exc:
         logger.exception("fetch_hourly_recipe_mismatches query failed: %s", exc)
-        return fallback_samples
+        return []
     finally:
         conn.close()
 
@@ -2005,30 +1919,38 @@ def generate_report_excel_workbook(
         cell.border = header_border
 
     r_idx4 = 7
-    for rhr in recipe_hourly_rows:
-        dev_text = "; ".join(rhr.deviated_parameters) if rhr.deviated_parameters else "All parameters match suggested prescription"
-        row_vals_sec1 = [
-            rhr.date,
-            rhr.hour_window,
-            rhr.machine_id,
-            rhr.die_id,
-            rhr.total_shots,
-            rhr.mismatched_shots,
-            f"{rhr.mismatch_rate_pct}%",
-            rhr.deviated_parameters_count,
-            dev_text,
-            rhr.status,
-        ]
-        for c_idx, val in enumerate(row_vals_sec1, 1):
-            cell = ws4.cell(row=r_idx4, column=c_idx, value=val)
-            cell.font = font_data_bold if c_idx in [5, 6, 7, 8, 10] else font_data
-            cell.alignment = align_left if c_idx == 9 else align_center
-            cell.border = thin_border
-            if c_idx == 10:
-                cell.fill = fill_compliant if rhr.status == "COMPLIANT" else fill_deviation
-            elif r_idx4 % 2 == 0:
-                cell.fill = fill_zebra
+    if not recipe_hourly_rows:
+        ws4.merge_cells(f"A{r_idx4}:J{r_idx4}")
+        cell_empty = ws4[f"A{r_idx4}"]
+        cell_empty.value = "No recipe deviation records found for this selection."
+        cell_empty.font = font_sub_header
+        cell_empty.alignment = align_center
         r_idx4 += 1
+    else:
+        for rhr in recipe_hourly_rows:
+            dev_text = "; ".join(rhr.deviated_parameters) if rhr.deviated_parameters else "All parameters match suggested prescription"
+            row_vals_sec1 = [
+                rhr.date,
+                rhr.hour_window,
+                rhr.machine_id,
+                rhr.die_id,
+                rhr.total_shots,
+                rhr.mismatched_shots,
+                f"{rhr.mismatch_rate_pct}%",
+                rhr.deviated_parameters_count,
+                dev_text,
+                rhr.status,
+            ]
+            for c_idx, val in enumerate(row_vals_sec1, 1):
+                cell = ws4.cell(row=r_idx4, column=c_idx, value=val)
+                cell.font = font_data_bold if c_idx in [5, 6, 7, 8, 10] else font_data
+                cell.alignment = align_left if c_idx == 9 else align_center
+                cell.border = thin_border
+                if c_idx == 10:
+                    cell.fill = fill_compliant if rhr.status == "COMPLIANT" else fill_deviation
+                elif r_idx4 % 2 == 0:
+                    cell.fill = fill_zebra
+            r_idx4 += 1
 
     r_idx4 += 2  # Spacing
 
@@ -2067,34 +1989,42 @@ def generate_report_excel_workbook(
         cell.border = header_border
     r_idx4 += 1
 
-    for hr in hourly_rows:
-        health_label = (
-            "CRITICAL DEVIATION"
-            if hr.mismatch_rate_pct >= 15
-            else ("ELEVATED" if hr.mismatch_rate_pct > 0 else "NOMINAL")
-        )
-        row_vals_sec2 = [
-            hr.date,
-            hr.hour_window,
-            hr.machine_id,
-            hr.die_id,
-            hr.total_shots,
-            hr.mismatched_shots,
-            f"{hr.mismatch_rate_pct}%",
-            hr.recorded_defects,
-            hr.predicted_defects,
-            health_label,
-        ]
-        for c_idx, val in enumerate(row_vals_sec2, 1):
-            cell = ws4.cell(row=r_idx4, column=c_idx, value=val)
-            cell.font = font_data_bold if c_idx in [5, 6, 7, 10] else font_data
-            cell.alignment = align_center
-            cell.border = thin_border
-            if c_idx == 10:
-                cell.fill = fill_compliant if health_label == "NOMINAL" else fill_deviation
-            elif r_idx4 % 2 == 0:
-                cell.fill = fill_zebra
+    if not hourly_rows:
+        ws4.merge_cells(f"A{r_idx4}:J{r_idx4}")
+        cell_empty2 = ws4[f"A{r_idx4}"]
+        cell_empty2.value = "No process out-of-range records found for this selection."
+        cell_empty2.font = font_sub_header
+        cell_empty2.alignment = align_center
         r_idx4 += 1
+    else:
+        for hr in hourly_rows:
+            health_label = (
+                "CRITICAL DEVIATION"
+                if hr.mismatch_rate_pct >= 15
+                else ("ELEVATED" if hr.mismatch_rate_pct > 0 else "NOMINAL")
+            )
+            row_vals_sec2 = [
+                hr.date,
+                hr.hour_window,
+                hr.machine_id,
+                hr.die_id,
+                hr.total_shots,
+                hr.mismatched_shots,
+                f"{hr.mismatch_rate_pct}%",
+                hr.recorded_defects,
+                hr.predicted_defects,
+                health_label,
+            ]
+            for c_idx, val in enumerate(row_vals_sec2, 1):
+                cell = ws4.cell(row=r_idx4, column=c_idx, value=val)
+                cell.font = font_data_bold if c_idx in [5, 6, 7, 10] else font_data
+                cell.alignment = align_center
+                cell.border = thin_border
+                if c_idx == 10:
+                    cell.fill = fill_compliant if health_label == "NOMINAL" else fill_deviation
+                elif r_idx4 % 2 == 0:
+                    cell.fill = fill_zebra
+            r_idx4 += 1
 
     # Footnote
     fn_cell4 = ws4.cell(row=r_idx4 + 1, column=1, value="Responsible: Neuriot labs")
