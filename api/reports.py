@@ -180,9 +180,11 @@ def get_hourly_mismatched_report(
     start_date: Optional[str] = Query(None, description="Custom period start date (YYYY-MM-DD)"),
     end_date: Optional[str] = Query(None, description="Custom period end date (YYYY-MM-DD)"),
     limit: Optional[int] = Query(None, ge=1, description="Max parts to evaluate"),
+    view: str = Query("process", description="Report view: 'recipe' (Suggested vs Set) or 'process' (Actual vs Tolerance)"),
 ):
     """
     Get time-stamped hourly aggregated report of mismatched/out-of-range parameters.
+    Supports both 'process' (physical shot drift) and 'recipe' (operator setpoints vs suggested prescription).
     """
     c = _clean_str(client, "All")
     m = _clean_str(machine, "All")
@@ -191,7 +193,17 @@ def get_hourly_mismatched_report(
     s = _clean_opt(start_date)
     e = _clean_opt(end_date)
     try:
-        from services.report_service import fetch_part_defect_comparisons, compute_hourly_mismatches
+        from services.report_service import (
+            fetch_part_defect_comparisons,
+            compute_hourly_mismatches,
+            fetch_hourly_recipe_mismatches,
+        )
+
+        if view == "recipe":
+            return fetch_hourly_recipe_mismatches(
+                client=c, machine=m, die=d, period=p, start_date=s, end_date=e, limit=limit
+            )
+
         records = fetch_part_defect_comparisons(
             die=d, machine=m, client=c, period=p, start_date=s, end_date=e, limit=limit
         )
@@ -201,5 +213,37 @@ def get_hourly_mismatched_report(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to generate hourly mismatch report: {str(exc)}",
+        ) from exc
+
+
+@router.get("/mismatched-parameters/recipe-hourly")
+def get_hourly_recipe_mismatched_report(
+    client: str = Query("All", description="Target client name or 'All'"),
+    machine: str = Query("All", description="Target machine name/id or 'All'"),
+    die: str = Query("All", description="Target die name or 'All'"),
+    period: str = Query("all", description="Period filter: all, today, last_7_days, last_month, ytd, custom"),
+    start_date: Optional[str] = Query(None, description="Custom period start date (YYYY-MM-DD)"),
+    end_date: Optional[str] = Query(None, description="Custom period end date (YYYY-MM-DD)"),
+    limit: Optional[int] = Query(None, ge=1, description="Max parts to evaluate"),
+):
+    """
+    Get time-stamped hourly report of operator machine setpoint deviations vs AI suggested prescriptions.
+    """
+    c = _clean_str(client, "All")
+    m = _clean_str(machine, "All")
+    d = _clean_str(die, "All")
+    p = _clean_str(period, "all")
+    s = _clean_opt(start_date)
+    e = _clean_opt(end_date)
+    try:
+        from services.report_service import fetch_hourly_recipe_mismatches
+        return fetch_hourly_recipe_mismatches(
+            client=c, machine=m, die=d, period=p, start_date=s, end_date=e, limit=limit
+        )
+    except Exception as exc:
+        logger.exception("[/api/reports/mismatched-parameters/recipe-hourly] Failed: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to generate recipe mismatch report: {str(exc)}",
         ) from exc
 
