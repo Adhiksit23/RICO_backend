@@ -78,12 +78,22 @@ class PartDefectComparisonRow(BaseModel):
     parameters: Dict[str, Any] = Field(default_factory=dict) # Core 23 process parameters
 
 
+class MonthOption(BaseModel):
+    value: str
+    label: str
+
+
 class ReportSummary(BaseModel):
     total_prescriptions: int
     total_parts: int
     die: str
     machine: str
     period: str
+    matching_parts: int = 0
+    preview_truncated: bool = False
+    too_large: bool = False
+    size_warning: Optional[str] = None
+    available_months: List[MonthOption] = Field(default_factory=list)
 
 
 class DefectAccuracyItem(BaseModel):
@@ -117,6 +127,7 @@ class PredictionAccuracyReport(BaseModel):
     ok_accuracy_pct: float = 100.0
     ng_accuracy_pct: float = 0.0
     total_parts_evaluated: int = 0
+    unscanned_count: int = 0
     true_ok_count: int = 0
     true_ng_count: int = 0
     actual_ok_count: int = 0
@@ -222,8 +233,27 @@ def _production_day(now_ist: datetime) -> date:
     return (now_ist - timedelta(hours=PRODUCTION_DAY_START_HOUR)).date()
 
 
+REPORT_UI_PREVIEW_LIMIT = 2000
+REPORT_MAX_EXPORT_ROWS = 25000
+REPORT_MAX_CUSTOM_DAYS = 31
+
+
 def _production_day_start(day: date) -> datetime:
     return datetime(day.year, day.month, day.day, PRODUCTION_DAY_START_HOUR, tzinfo=IST)
+
+
+def _parse_month_token(period: str) -> Optional[Tuple[int, int]]:
+    normalized = (period or "").strip().lower()
+    if normalized.startswith("month:"):
+        normalized = normalized[6:].strip()
+    if len(normalized) == 7 and normalized[4] == "-":
+        try:
+            y, m = int(normalized[:4]), int(normalized[5:7])
+            if 1 <= m <= 12 and 2000 <= y <= 2100:
+                return y, m
+        except ValueError:
+            return None
+    return None
 
 
 def _production_day_bounds(
@@ -231,8 +261,15 @@ def _production_day_bounds(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
 ) -> tuple[Optional[datetime], Optional[datetime]]:
-    normalized_period = (period or "all").lower()
+    normalized_period = (period or "all").lower().strip()
     anchor = _production_day(datetime.now(IST))
+
+    month_pair = _parse_month_token(normalized_period)
+    if month_pair is not None:
+        y, mo = month_pair
+        first_day = date(y, mo, 1)
+        next_month = date(y + 1, 1, 1) if mo == 12 else date(y, mo + 1, 1)
+        return _production_day_start(first_day), _production_day_start(next_month)
 
     if normalized_period == "all":
         return None, _production_day_start(anchor + timedelta(days=1))
@@ -261,6 +298,143 @@ def _production_day_bounds(
         end = _production_day_start(date.fromisoformat(str(end_date)[:10]) + timedelta(days=1)) if end_date else None
         return start, end
     return None, None
+
+
+def validate_report_period(
+    period: str,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+) -> Tuple[bool, Optional[str]]:
+    """Enforce month-by-month (<=31 days) window for detailed part reports."""
+    p = (period or "").strip().lower()
+    if p in ("all", "ytd", ""):
+        return (
+            False,
+            "Reports are scoped to 1 month at a time (All Time / Year-to-Date is disabled to prevent timeouts). Please select a specific month or a date range up to 31 days.",
+        )
+    if p == "custom":
+        if not start_date or not end_date:
+            return (
+                False,
+                "Please select both From and To dates (maximum 31 days) to load Custom Range reports.",
+            )
+        try:
+            d1 = date.fromisoformat(str(start_date)[:10])
+            d2 = date.fromisoformat(str(end_date)[:10])
+        except ValueError:
+            return False, "Invalid custom date format. Expected YYYY-MM-DD."
+        if d2 < d1:
+            return False, "Custom Range 'To' date cannot be earlier than 'From' date."
+        span_days = (d2 - d1).days + 1
+        if span_days > REPORT_MAX_CUSTOM_DAYS:
+            return (
+                False,
+                f"Selected Custom Range spans {span_days} days. Reports are limited to {REPORT_MAX_CUSTOM_DAYS} days (1 month) at a time so data loads reliably.",
+            )
+        return True, None
+    if p in ("today", "last_7_days", "last_month") or _parse_month_token(p) is not None:
+        return True, None
+    return False, f"Unsupported report period '{period}'. Please select a month or ≤31-day window."
+
+
+def fetch_available_report_months(limit_months: int = 24) -> List[MonthOption]:
+    """Return distinct YYYY-MM production months available in rico.part (newest first)."""
+    conn = _get_db_conn()
+    if conn:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT DISTINCT
+                        TO_CHAR((manufactored_on AT TIME ZONE 'Asia/Kolkata') - INTERVAL '6 hours', 'YYYY-MM') AS ym
+                    FROM rico.part
+                    WHERE manufactored_on IS NOT NULL
+                    ORDER BY ym DESC
+                    LIMIT %s;
+                    """,
+                    (limit_months,),
+                )
+                rows = cur.fetchall()
+            months: List[MonthOption] = []
+            for (ym,) in rows:
+                if not ym:
+                    continue
+                try:
+                    label = datetime.strptime(str(ym), "%Y-%m").strftime("%B %Y")
+                    months.append(MonthOption(value=str(ym), label=label))
+                except ValueError:
+                    continue
+            if months:
+                return months
+        except Exception as exc:
+            logger.warning("Could not fetch available report months: %s", exc)
+        finally:
+            conn.close()
+
+    # Fallback: last 6 calendar months from today IST
+    anchor = _production_day(datetime.now(IST))
+    fallback: List[MonthOption] = []
+    cur_y, cur_m = anchor.year, anchor.month
+    for _ in range(6):
+        ym = f"{cur_y:04d}-{cur_m:02d}"
+        label = date(cur_y, cur_m, 1).strftime("%B %Y")
+        fallback.append(MonthOption(value=ym, label=label))
+        cur_m -= 1
+        if cur_m == 0:
+            cur_m = 12
+            cur_y -= 1
+    return fallback
+
+
+def count_report_matching_parts(
+    die: Optional[str] = None,
+    machine: Optional[str] = None,
+    client: Optional[str] = None,
+    period: str = "last_month",
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+) -> int:
+    """Fast pre-flight COUNT(*) of matching parts before loading full report payloads."""
+    conn = _get_db_conn()
+    if not conn:
+        return 0
+    try:
+        conditions = ["p.id_part IS NOT NULL"]
+        params: List[Any] = []
+        start_bound, end_bound = _production_day_bounds(period, start_date, end_date)
+        if die and die != "All":
+            conditions.append("p.id_die = %s")
+            params.append(die)
+        if machine and machine != "All":
+            conditions.append("(p.id_machine::text = %s OR m.name = %s)")
+            params.extend([machine, machine])
+        if client and client != "All":
+            conditions.append("c.name = %s")
+            params.append(client)
+        if start_bound is not None:
+            conditions.append("p.manufactored_on >= %s")
+            params.append(start_bound)
+        if end_bound is not None:
+            conditions.append("p.manufactored_on < %s")
+            params.append(end_bound)
+
+        where_str = f"WHERE {' AND '.join(conditions)}"
+        query = f"""
+            SELECT COUNT(*)
+            FROM rico.part p
+            LEFT JOIN rico.machine m ON p.id_machine::text = m.id_machine::text
+            LEFT JOIN rico.client c ON p.id_client = c.id_client
+            {where_str};
+        """
+        with conn.cursor() as cur:
+            cur.execute(query, tuple(params))
+            row = cur.fetchone()
+            return int(row[0] or 0) if row else 0
+    except Exception as exc:
+        logger.warning("Failed counting matching report parts: %s", exc)
+        return 0
+    finally:
+        conn.close()
 
 
 def _get_db_conn():
@@ -411,11 +585,13 @@ def fetch_part_defect_comparisons(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     limit: Optional[int] = None,
+    include_parameters: bool = True,
 ) -> List[PartDefectComparisonRow]:
     """
     Fetch parts with their predicted defect probabilities and actual recorded defects.
     """
     conn = _get_db_conn()
+    db_connected = conn is not None
     records: List[PartDefectComparisonRow] = []
 
     if conn:
@@ -477,17 +653,24 @@ def fetch_part_defect_comparisons(
                 part_ids = [r[0] for r in parts]
 
                 # 1. Fetch actual recorded shop-floor defects from rico.part_quality
+                #    Exclude disabled rows, blank defect_type, and PLC communication entries.
                 cur.execute(
                     """
                     SELECT id_part, defect_type
                     FROM rico.part_quality
-                    WHERE enabled IS TRUE AND id_part = ANY(%s);
+                    WHERE enabled IS TRUE AND id_part = ANY(%s)
+                      AND COALESCE(enabled, TRUE) = TRUE
+                      AND defect_type IS NOT NULL
+                      AND BTRIM(defect_type) <> ''
+                      AND UPPER(defect_type) NOT LIKE 'PLC_COMM%%';
                     """,
                     (part_ids,),
                 )
                 actual_defects_map: Dict[str, List[str]] = {}
                 for pid, dtype in cur.fetchall():
-                    actual_defects_map.setdefault(pid, []).append((dtype or "").lower())
+                    cleaned_dt = (dtype or "").strip().lower()
+                    if cleaned_dt:
+                        actual_defects_map.setdefault(pid, []).append(cleaned_dt)
 
                 # 2. Fetch AI defect predictions AND Parameter Health columns from rico.part_quality_prediction
                 cur.execute(
@@ -548,68 +731,69 @@ def fetch_part_defect_comparisons(
                         if total_val and not pqp_oor_map[pid]["params_total"]:
                             pqp_oor_map[pid]["params_total"] = total_val
 
-                # 3. Fetch all 23 actual parameters for parts
+                # 3. Fetch all 23 actual parameters for parts (needed for Excel export, skipped for lightweight UI preview)
                 part_params_map: Dict[str, Dict[str, Any]] = {}
-                try:
-                    cur.execute(
-                        """
-                        SELECT *
-                        FROM rico.vw_part_operating_parameters_wide
-                        WHERE id_part = ANY(%s);
-                        """,
-                        (part_ids,),
-                    )
-                    col_names = [desc[0].lower() for desc in cur.description]
-                    for r in cur.fetchall():
-                        r_dict = dict(zip(col_names, r))
-                        pid = str(r_dict.get("id_part"))
-                        part_params_map[pid] = {}
-                        for p_name, aliases in REPORT_PARAMETERS:
-                            val = None
-                            for alias in aliases:
-                                c_name = alias.lower().replace(" ", "_")
-                                if c_name in r_dict and r_dict[c_name] is not None:
-                                    try:
-                                        val = round(float(r_dict[c_name]), 2)
-                                    except (TypeError, ValueError):
-                                        val = r_dict[c_name]
-                                    break
-                            part_params_map[pid][p_name] = val
-                except Exception:
-                    # Fallback if view is not yet created in the DB: query raw operating_parameter
-                    if conn and hasattr(conn, "rollback"):
-                        try:
-                            conn.rollback()
-                        except Exception:
-                            pass
+                if include_parameters:
                     try:
                         cur.execute(
                             """
-                            SELECT id_part, parameter_name, value
-                            FROM rico.operating_parameter
+                            SELECT *
+                            FROM rico.vw_part_operating_parameters_wide
                             WHERE id_part = ANY(%s);
                             """,
                             (part_ids,),
                         )
-                        alias_to_display = {}
-                        for p_name, aliases in REPORT_PARAMETERS:
-                            for a in aliases:
-                                alias_to_display[a.lower()] = p_name
-                                alias_to_display[a.lower().replace(" ", "_")] = p_name
+                        col_names = [desc[0].lower() for desc in cur.description]
+                        for r in cur.fetchall():
+                            r_dict = dict(zip(col_names, r))
+                            pid = str(r_dict.get("id_part"))
+                            part_params_map[pid] = {}
+                            for p_name, aliases in REPORT_PARAMETERS:
+                                val = None
+                                for alias in aliases:
+                                    c_name = alias.lower().replace(" ", "_")
+                                    if c_name in r_dict and r_dict[c_name] is not None:
+                                        try:
+                                            val = round(float(r_dict[c_name]), 2)
+                                        except (TypeError, ValueError):
+                                            val = r_dict[c_name]
+                                        break
+                                part_params_map[pid][p_name] = val
+                    except Exception:
+                        # Fallback if view is not yet created in the DB: query raw operating_parameter
+                        if conn and hasattr(conn, "rollback"):
+                            try:
+                                conn.rollback()
+                            except Exception:
+                                pass
+                        try:
+                            cur.execute(
+                                """
+                                SELECT id_part, parameter_name, value
+                                FROM rico.operating_parameter
+                                WHERE id_part = ANY(%s);
+                                """,
+                                (part_ids,),
+                            )
+                            alias_to_display = {}
+                            for p_name, aliases in REPORT_PARAMETERS:
+                                for a in aliases:
+                                    alias_to_display[a.lower()] = p_name
+                                    alias_to_display[a.lower().replace(" ", "_")] = p_name
 
-                        for pid, pname, val in cur.fetchall():
-                            pid_str = str(pid)
-                            if pid_str not in part_params_map:
-                                part_params_map[pid_str] = {}
-                            clean_pname = (pname or "").lower().strip()
-                            disp = alias_to_display.get(clean_pname) or alias_to_display.get(clean_pname.replace(" ", "_"))
-                            if disp and val is not None:
-                                try:
-                                    part_params_map[pid_str][disp] = round(float(val), 2)
-                                except (TypeError, ValueError):
-                                    part_params_map[pid_str][disp] = val
-                    except Exception as e_fallback:
-                        logger.warning("Could not fetch parameter fallback: %s", e_fallback)
+                            for pid, pname, val in cur.fetchall():
+                                pid_str = str(pid)
+                                if pid_str not in part_params_map:
+                                    part_params_map[pid_str] = {}
+                                clean_pname = (pname or "").lower().strip()
+                                disp = alias_to_display.get(clean_pname) or alias_to_display.get(clean_pname.replace(" ", "_"))
+                                if disp and val is not None:
+                                    try:
+                                        part_params_map[pid_str][disp] = round(float(val), 2)
+                                    except (TypeError, ValueError):
+                                        part_params_map[pid_str][disp] = val
+                        except Exception as e_fallback:
+                            logger.warning("Could not fetch parameter fallback: %s", e_fallback)
 
                 today_str = datetime.now(IST).strftime("%Y-%m-%d")
 
@@ -622,19 +806,35 @@ def fetch_part_defect_comparisons(
                     act_list = actual_defects_map.get(part_id, [])
                     has_actual_defect = len(act_list) > 0
 
-                    def check_actual(name: str) -> str:
-                        target = name.lower().replace("_", "")
-                        return "1" if any(target in a.replace("-", "").replace("_", "") for a in act_list) else "0"
+                    def check_actual(names: Tuple[str, ...]) -> str:
+                        return (
+                            "1"
+                            if any(
+                                t in a.replace("-", "").replace("_", "").replace(" ", "")
+                                for a in act_list
+                                for t in names
+                            )
+                            else "0"
+                        )
+
+                    bh_flag = check_actual(("blowhole",))
+                    nf_flag = check_actual(("nonfilling", "prefilling"))
+                    po_flag = check_actual(("porosity",))
+                    sh_flag = check_actual(("shrinkage",))
+                    ch_flag = check_actual(("chipoff",))
+                    cr_flag = check_actual(("crack",))
+                    matched_any_target = any(f == "1" for f in (bh_flag, nf_flag, po_flag, sh_flag, ch_flag, cr_flag))
+                    other_flag = "1" if (has_actual_defect and not matched_any_target) else "0"
 
                     recorded_data = DefectRecordedMap(
-                        ok="DEFECT" if has_actual_defect else (part_st or "UNKNOWN").strip().upper(),
-                        blow_hole=check_actual("blow_hole"),
-                        non_filling=check_actual("non_filling"),
-                        porosity=check_actual("porosity"),
-                        shrinkage=check_actual("shrinkage"),
-                        chip_off=check_actual("chipoff"),
-                        crack=check_actual("crack"),
-                        other="0",
+                        ok="DEFECT" if has_actual_defect else "OK",
+                        blow_hole=bh_flag,
+                        non_filling=nf_flag,
+                        porosity=po_flag,
+                        shrinkage=sh_flag,
+                        chip_off=ch_flag,
+                        crack=cr_flag,
+                        other=other_flag,
                     )
 
                     # --- Parameter Health & Out-of-Range values from rico.part_quality_prediction ---
@@ -643,6 +843,8 @@ def fetch_part_defect_comparisons(
                     part_compared = int(pqp_info.get("params_compared") or 0)
                     part_total = int(pqp_info.get("params_total") or 0)
                     part_mv = str(pqp_info.get("monitor_verdict") or "").strip().upper()
+                    preds = pred_map.get(part_id, {})
+                    is_scanned = (part_compared > 0) or bool(part_mv) or bool(preds)
 
                     # --- Predicted defect logic ---
                     # Threshold: 60% probability AND >= 4 parameters out of range
@@ -650,27 +852,37 @@ def fetch_part_defect_comparisons(
                     DEFECT_PROB_THRESHOLD = 0.60
                     OOR_GATE = 4
 
-                    preds = pred_map.get(part_id, {})
-                    any_high_prob = any(p > DEFECT_PROB_THRESHOLD for p in preds.values())
-                    gates_passed = any_high_prob and (part_oor >= OOR_GATE)
+                    if not is_scanned:
+                        predicted_data = DefectPredictionMap(
+                            ok="NOT SCANNED",
+                            blow_hole="—",
+                            non_filling="—",
+                            porosity="—",
+                            shrinkage="—",
+                            chip_off="—",
+                            crack="—",
+                        )
+                    else:
+                        any_high_prob = any(p > DEFECT_PROB_THRESHOLD for p in preds.values())
+                        gates_passed = any_high_prob and (part_oor >= OOR_GATE)
 
-                    def format_pred(name: str) -> str:
-                        """Always show probability; 1/0 reflects the probability threshold,
-                        while the overall DEFECT verdict uses the dual gate."""
-                        p_val = preds.get(name.lower(), 0.0)
-                        flag = "1" if p_val > DEFECT_PROB_THRESHOLD else "0"
-                        return f"{flag} ({int(p_val * 100)}%)"
+                        def format_pred(name: str) -> str:
+                            """Always show probability; 1/0 reflects the probability threshold,
+                            while the overall DEFECT verdict uses the dual gate."""
+                            p_val = preds.get(name.lower(), 0.0)
+                            flag = "1" if p_val > DEFECT_PROB_THRESHOLD else "0"
+                            return f"{flag} ({int(p_val * 100)}%)"
 
-                    predicted_data = DefectPredictionMap(
-                        # Overall verdict requires BOTH: prob > 60% AND params_oor >= 4
-                        ok="DEFECT" if gates_passed else "OK",
-                        blow_hole=format_pred("blow_hole"),
-                        non_filling=format_pred("non_filling"),
-                        porosity=format_pred("porosity"),
-                        shrinkage=format_pred("shrinkage"),
-                        chip_off=format_pred("chipoff"),
-                        crack=format_pred("crack"),
-                    )
+                        predicted_data = DefectPredictionMap(
+                            # Overall verdict requires BOTH: prob > 60% AND params_oor >= 4
+                            ok="DEFECT" if gates_passed else "OK",
+                            blow_hole=format_pred("blow_hole"),
+                            non_filling=format_pred("non_filling"),
+                            porosity=format_pred("porosity"),
+                            shrinkage=format_pred("shrinkage"),
+                            chip_off=format_pred("chipoff"),
+                            crack=format_pred("crack"),
+                        )
 
                     customer_qr_val = str(cust_qr).strip() if cust_qr else ""
                     status_val = str(part_st).strip() if part_st is not None else ""
@@ -705,8 +917,8 @@ def fetch_part_defect_comparisons(
             if conn:
                 conn.close()
 
-    # Fallback sample rows if DB is empty / offline — reflects new dual-gate logic (60% + >=4 OOR)
-    if not records:
+    # Fallback sample rows only if DB is offline — reflects new dual-gate logic (60% + >=4 OOR)
+    if not records and not db_connected:
         today_str = datetime.now(IST).strftime("%Y-%m-%d")
         now_time = datetime.now(IST)
         # (serial, pred_type, rec_type, monitor_verdict, params_oor)
@@ -793,20 +1005,24 @@ def compute_prediction_accuracy(
     }
     audit_rows: List[AccuracyPartAuditRow] = []
 
-    # Confusion matrix counters across all parts
+    # Confusion matrix counters across scanned parts only
     total_parts_evaluated = 0
+    unscanned_count = 0
     actual_ok_count = 0
     actual_ng_count = 0
     true_ok_count = 0
     true_ng_count = 0
 
     for r in part_defect_records:
-        verdict = str(r.recorded.ok).strip().upper()
-        if verdict not in ("OK", "NG", "DEFECT"):
-            continue  # No completed inspection or active defect to evaluate.
+        pred_verdict_str = str(r.predicted.ok).strip().upper()
+        is_scanned = pred_verdict_str != "NOT SCANNED" and ((r.params_compared or 0) > 0 or bool(r.monitor_verdict) or pred_verdict_str in ("OK", "DEFECT"))
+        if not is_scanned or pred_verdict_str == "NOT SCANNED":
+            unscanned_count += 1
+            continue
+
         total_parts_evaluated += 1
-        rec_ok = verdict == "OK"
-        pred_ok = str(r.predicted.ok).strip().upper() == "OK"
+        rec_ok = str(r.recorded.ok).strip().upper() == "OK"
+        pred_ok = pred_verdict_str == "OK"
 
         if rec_ok:
             actual_ok_count += 1
@@ -897,6 +1113,7 @@ def compute_prediction_accuracy(
         ok_accuracy_pct=ok_accuracy_pct,
         ng_accuracy_pct=ng_accuracy_pct,
         total_parts_evaluated=total_parts_evaluated,
+        unscanned_count=unscanned_count,
         true_ok_count=true_ok_count,
         true_ng_count=true_ng_count,
         actual_ok_count=actual_ok_count,
@@ -1301,14 +1518,16 @@ def get_report_preview_data(
     client: Optional[str] = "All",
     machine: Optional[str] = "All",
     die: Optional[str] = "All",
-    period: str = "all",
+    period: str = "last_month",
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     limit: Optional[int] = None,
 ) -> ReportPreviewResponse:
     """
     Get compiled JSON preview data for frontend UI viewing.
+    Enforces a month-by-month (<=31 days) window and size guardrails so large queries cannot hang the UI.
     """
+    available_months = fetch_available_report_months()
     prescribed = fetch_prescribed_parameters(
         die=die,
         machine=machine,
@@ -1316,7 +1535,63 @@ def get_report_preview_data(
         start_date=start_date,
         end_date=end_date,
     )
-    defect_records = fetch_part_defect_comparisons(
+
+    is_valid, period_err = validate_report_period(period, start_date, end_date)
+    if not is_valid:
+        return ReportPreviewResponse(
+            prescribed_parameters=prescribed,
+            part_defect_records=[],
+            prediction_accuracy=compute_prediction_accuracy([]),
+            hourly_mismatches=[],
+            hourly_recipe_mismatches=[],
+            summary=ReportSummary(
+                total_prescriptions=len(prescribed),
+                total_parts=0,
+                die=die or "All",
+                machine=machine or "All",
+                period=period or "last_month",
+                matching_parts=0,
+                preview_truncated=False,
+                too_large=True,
+                size_warning=period_err,
+                available_months=available_months,
+            ),
+        )
+
+    matching_parts = count_report_matching_parts(
+        die=die,
+        machine=machine,
+        client=client,
+        period=period,
+        start_date=start_date,
+        end_date=end_date,
+    )
+    if matching_parts > REPORT_MAX_EXPORT_ROWS:
+        return ReportPreviewResponse(
+            prescribed_parameters=prescribed,
+            part_defect_records=[],
+            prediction_accuracy=compute_prediction_accuracy([]),
+            hourly_mismatches=[],
+            hourly_recipe_mismatches=[],
+            summary=ReportSummary(
+                total_prescriptions=len(prescribed),
+                total_parts=0,
+                die=die or "All",
+                machine=machine or "All",
+                period=period or "last_month",
+                matching_parts=matching_parts,
+                preview_truncated=False,
+                too_large=True,
+                size_warning=(
+                    f"Selection contains {matching_parts:,} parts, which exceeds the {REPORT_MAX_EXPORT_ROWS:,}-part "
+                    "single-report limit and cannot be loaded safely. Please filter by Die, Machine, or a shorter date range."
+                ),
+                available_months=available_months,
+            ),
+        )
+
+    # Fetch month-level defect records WITHOUT heavy 23-col operating parameter pivot for crisp preview speed
+    defect_records_all = fetch_part_defect_comparisons(
         die=die,
         machine=machine,
         client=client,
@@ -1324,9 +1599,10 @@ def get_report_preview_data(
         start_date=start_date,
         end_date=end_date,
         limit=limit,
+        include_parameters=False,
     )
-    accuracy = compute_prediction_accuracy(defect_records)
-    hourly = compute_hourly_mismatches(defect_records)
+    accuracy = compute_prediction_accuracy(defect_records_all)
+    hourly = compute_hourly_mismatches(defect_records_all)
     recipe_hourly = fetch_hourly_recipe_mismatches(
         client=client,
         machine=machine,
@@ -1337,18 +1613,34 @@ def get_report_preview_data(
         limit=limit,
     )
 
+    ui_cap = int(limit) if limit is not None else REPORT_UI_PREVIEW_LIMIT
+    total_matched = max(matching_parts, len(defect_records_all))
+    preview_truncated = len(defect_records_all) > ui_cap
+    preview_records = defect_records_all[:ui_cap] if preview_truncated else defect_records_all
+    trunc_warning = (
+        f"Loaded {total_matched:,} parts for this period. Browser table preview shows the latest {ui_cap:,} rows for responsiveness; "
+        f"Prediction Accuracy, Hourly Mismatches, and Excel Export include all {total_matched:,} parts."
+        if preview_truncated
+        else None
+    )
+
     return ReportPreviewResponse(
         prescribed_parameters=prescribed,
-        part_defect_records=defect_records,
+        part_defect_records=preview_records,
         prediction_accuracy=accuracy,
         hourly_mismatches=hourly,
         hourly_recipe_mismatches=recipe_hourly,
         summary=ReportSummary(
             total_prescriptions=len(prescribed),
-            total_parts=len(defect_records),
+            total_parts=len(defect_records_all),
             die=die or "All",
             machine=machine or "All",
-            period=period or "all",
+            period=period or "last_month",
+            matching_parts=total_matched,
+            preview_truncated=preview_truncated,
+            too_large=False,
+            size_warning=trunc_warning,
+            available_months=available_months,
         ),
     )
 
@@ -1357,7 +1649,7 @@ def generate_report_excel_workbook(
     client: Optional[str] = "All",
     machine: Optional[str] = "All",
     die: Optional[str] = "All",
-    period: str = "all",
+    period: str = "last_month",
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     limit: Optional[int] = None,
@@ -1370,6 +1662,24 @@ def generate_report_excel_workbook(
       4. Hourly Mismatches
     Styled professionally matching RICO specifications.
     """
+    is_valid, period_err = validate_report_period(period, start_date, end_date)
+    if not is_valid:
+        raise ValueError(period_err or "Invalid report period.")
+
+    matching_parts = count_report_matching_parts(
+        die=die,
+        machine=machine,
+        client=client,
+        period=period,
+        start_date=start_date,
+        end_date=end_date,
+    )
+    if limit is None and matching_parts > REPORT_MAX_EXPORT_ROWS:
+        raise ValueError(
+            f"Selection contains {matching_parts:,} parts, exceeding the {REPORT_MAX_EXPORT_ROWS:,}-row Excel export limit. "
+            "Please filter by Die, Machine, or choose a shorter date range."
+        )
+
     prescribed_rows = fetch_prescribed_parameters(
         die=die,
         machine=machine,
@@ -1385,6 +1695,7 @@ def generate_report_excel_workbook(
         start_date=start_date,
         end_date=end_date,
         limit=limit,
+        include_parameters=True,
     )
 
     wb = openpyxl.Workbook()
@@ -1578,11 +1889,21 @@ def generate_report_excel_workbook(
     # Data Rows
     current_row = 3
     for b in defect_comparison_rows:
-        oor_status_str = (
-            f"≥4 OOR ({b.params_out_of_range} out of range)"
-            if (b.params_out_of_range or 0) >= 4
-            else f"<4 OOR ({b.params_out_of_range} out of range)"
+        is_part_scanned = str(b.predicted.ok).strip().upper() != "NOT SCANNED" and (
+            (b.params_compared or 0) > 0 or bool(b.monitor_verdict)
         )
+        if not is_part_scanned:
+            oor_status_str = "NOT SCANNED (Missing Telemetry)"
+            oor_compared_str = "Not Scanned"
+            monitor_str = "NOT SCANNED"
+        else:
+            oor_status_str = (
+                f"≥4 OOR ({b.params_out_of_range} out of range)"
+                if (b.params_out_of_range or 0) >= 4
+                else f"<4 OOR ({b.params_out_of_range} out of range)"
+            )
+            oor_compared_str = f"{b.params_out_of_range} / {b.params_compared}" if b.params_compared else str(b.params_out_of_range)
+            monitor_str = b.monitor_verdict or "-"
         row_vals = [
             b.source,
             b.today_date,
@@ -1595,8 +1916,8 @@ def generate_report_excel_workbook(
             b.status or "-",
             b.prescription_id,
             # Parameter Health
-            b.monitor_verdict or "-",
-            f"{b.params_out_of_range} / {b.params_compared}" if b.params_compared else str(b.params_out_of_range),
+            monitor_str,
+            oor_compared_str,
             oor_status_str,
             # Predicted
             b.predicted.ok,
@@ -1693,9 +2014,10 @@ def generate_report_excel_workbook(
     ws3["A1"].alignment = align_center
 
     ws3.merge_cells("A2:L2")
+    unscanned_note = f" | Unscanned Skipped: {accuracy_report.unscanned_count}" if accuracy_report.unscanned_count else ""
     ws3["A2"] = (
         f"Die: {die or 'All'} | Machine: {machine or 'All'} | Period: {period.upper()} | "
-        f"Target: 6 Defect Types (Dual Gate: Prob > 60% & OOR >= 4 | Evaluated after 3 days)"
+        f"Target: 6 Defect Types (Dual Gate: Prob > 60% & OOR >= 4 | Evaluated after 3 days){unscanned_note}"
     )
     ws3["A2"].fill = PatternFill(start_color="203764", end_color="203764", fill_type="solid")
     ws3["A2"].font = Font(name=font_family, size=9, italic=True, color="D9E1F2")
