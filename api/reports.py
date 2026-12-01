@@ -11,6 +11,7 @@ from fastapi.responses import StreamingResponse
 
 from services.report_service import (
     ReportPreviewResponse,
+    fetch_available_report_months,
     generate_report_excel_workbook,
     get_report_preview_data,
 )
@@ -41,26 +42,42 @@ def _clean_opt(val: Any) -> Optional[str]:
     return str(val)
 
 
+def _clean_int(val: Any) -> Optional[int]:
+    if val is None:
+        return None
+    if hasattr(val, "default"):
+        d = getattr(val, "default")
+        return int(d) if d is not ... and d is not None else None
+    return int(val)
+
+
+@router.get("/months")
+def get_available_months():
+    """Return available YYYY-MM production months for month-by-month report selection."""
+    return {"months": [m.model_dump() for m in fetch_available_report_months()]}
+
+
 @router.get("/preview", response_model=ReportPreviewResponse)
 def get_report_preview(
     client: str = Query("All", description="Target client name or 'All'"),
     machine: str = Query("All", description="Target machine name/id or 'All'"),
     die: str = Query("All", description="Target die name (e.g. S17) or 'All'"),
-    period: str = Query("all", description="Period filter: all, today, last_7_days, last_month, ytd, custom"),
+    period: str = Query("last_month", description="Period filter: YYYY-MM, today, last_7_days, last_month, custom (<=31 days)"),
     start_date: Optional[str] = Query(None, description="Custom period start date (YYYY-MM-DD)"),
     end_date: Optional[str] = Query(None, description="Custom period end date (YYYY-MM-DD)"),
-    limit: Optional[int] = Query(None, ge=1, description="Max parts to preview (default: all matching rows, no limit)"),
+    limit: Optional[int] = Query(None, ge=1, description="Max parts to preview in table"),
 ):
     """
     Get paginated/structured report preview data (JSON) for tabular UI viewing.
-    Contains 'Prescription history', 'Predicted vs Actual', and 'Prediction Accuracy' datasets.
+    Scoped to 1 month (max 31 days) to ensure reliable load times.
     """
     c = _clean_str(client, "All")
     m = _clean_str(machine, "All")
     d = _clean_str(die, "All")
-    p = _clean_str(period, "all")
+    p = _clean_str(period, "last_month")
     s = _clean_opt(start_date)
     e = _clean_opt(end_date)
+    lim = _clean_int(limit)
 
     try:
         data = get_report_preview_data(
@@ -70,7 +87,7 @@ def get_report_preview(
             period=p,
             start_date=s,
             end_date=e,
-            limit=limit,
+            limit=lim,
         )
         return data
     except Exception as exc:
@@ -86,32 +103,22 @@ def export_report_excel(
     client: str = Query("All", description="Target client name or 'All'"),
     machine: str = Query("All", description="Target machine name/id or 'All'"),
     die: str = Query("All", description="Target die name or 'All'"),
-    period: str = Query("all", description="Period filter: all, today, last_7_days, last_month, ytd, custom"),
+    period: str = Query("last_month", description="Period filter: YYYY-MM, today, last_7_days, last_month, custom (<=31 days)"),
     start_date: Optional[str] = Query(None, description="Custom period start date (YYYY-MM-DD)"),
     end_date: Optional[str] = Query(None, description="Custom period end date (YYYY-MM-DD)"),
-    limit: Optional[int] = Query(None, ge=1, description="Max parts to export (default: all matching rows)"),
+    limit: Optional[int] = Query(None, ge=1, description="Max parts to export"),
 ):
     """
-    Generate and stream a production-grade 3-sheet Excel spreadsheet (.xlsx):
-      - Sheet 1: 'Prescription history'
-          * Machine ID, Die ID, Prescription ID, Date Provided
-          * Min, Mean, Max for each calibrated casting parameter (Velocity, Pressures, Positions, Temperatures)
-      - Sheet 2: 'Predicted vs Actual'
-          * Identification: Source, Today's Date, Machine ID, Die ID, Mfg Date, Mfg Time, Part Serial, Customer QR, Status (Traceability), Prescription ID
-          * Parameter Health: Monitor Verdict, OOR / Compared, OOR Status (≥4 Rule)
-          * Predicted (Defects): Dual-gate verdict (Prob > 60% AND OOR >= 4), Blow Hole, Non-filling, Porosity, Shrinkage, Chip-off, Crack
-          * Recorded (Defects): Shop-floor inspection records (OK, Blow Hole, Non-filling, Porosity, Shrinkage, Chip-off, Crack, Other)
-      - Sheet 3: 'Prediction Accuracy'
-          * Summary KPI Cards (Overall Accuracy %, Total Sample, Gains, Losses)
-          * Defect Type Breakdown Table with accuracy rates per defect category
-          * Detailed Part-Level Audit Log detailing serial, customer QR, status, predicted vs recorded labels, and GAIN/LOSS outcome
+    Generate and stream a production-grade 4-sheet Excel spreadsheet (.xlsx).
+    Scoped to 1 month (<=31 days) and capped at safe export volume.
     """
     c = _clean_str(client, "All")
     m = _clean_str(machine, "All")
     d = _clean_str(die, "All")
-    p = _clean_str(period, "all")
+    p = _clean_str(period, "last_month")
     s = _clean_opt(start_date)
     e = _clean_opt(end_date)
+    lim = _clean_int(limit)
 
     try:
         excel_stream = generate_report_excel_workbook(
@@ -121,7 +128,7 @@ def export_report_excel(
             period=p,
             start_date=s,
             end_date=e,
-            limit=limit,
+            limit=lim,
         )
 
         date_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -136,6 +143,11 @@ def export_report_excel(
                 "Access-Control-Expose-Headers": "Content-Disposition",
             },
         )
+    except ValueError as val_exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(val_exc),
+        ) from val_exc
     except Exception as exc:
         logger.exception("[/api/reports/export] Failed to generate Excel report: %s", exc)
         raise HTTPException(
