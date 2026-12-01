@@ -17,6 +17,7 @@ from typing import Any, Optional
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
+from services.history_scan import IncompleteScan
 
 from services.config import (
     IOT_SYNC_ENABLED,
@@ -137,27 +138,18 @@ def run_iot_sync(trigger: str = "scheduler") -> dict[str, Any]:
         from services.shot_update import (
             get_auth_token_shot,
             get_iot_data_shot,
-            update_date_path_shot,
         )
 
-        data_path = update_date_path_shot()
         token = get_auth_token_shot()
-        saved = get_iot_data_shot(token, data_path)
-        result["shot_sync"] = "ok"
-        result["shot_sync_saved"] = len(saved)
-        logger.info("[iot-sync] Shot sync completed (%s), saved %s parts", trigger, len(saved))
-
-        if saved:
-            seen = set()
-            for die, part_id in saved:
-                key = (die, part_id)
-                if key in seen:
-                    continue
-                seen.add(key)
-                _queue_predict_monitor(die, part_id, trigger)
-            result["predict_monitor"] = "queued"
-        else:
-            result["predict_monitor"] = "not_queued"
+        try:
+            saved = get_iot_data_shot(token, trigger=trigger)
+            result.update(shot_sync='ok', shot_sync_saved=len(saved),
+                          predict_monitor='queued' if saved else 'not_queued')
+        except IncompleteScan as exc:
+            result.update(status='incomplete', shot_sync='incomplete', error=str(exc),
+                          failed_page=exc.page, completed_through=exc.checkpoint,
+                          shot_sync_saved=exc.saved, predict_monitor='queued' if exc.saved else 'not_queued')
+            logger.warning('[iot-sync] Incomplete shot scan: %s', exc)
 
         if IOT_SYNC_INCLUDE_LEGACY:
             now = datetime.now(timezone.utc)
@@ -182,6 +174,10 @@ def run_iot_sync(trigger: str = "scheduler") -> dict[str, Any]:
                         result["legacy_sync"] = "ok"
                         _last_legacy_run_at = now
                         logger.info("[iot-sync] Legacy sync completed (%s)", trigger)
+                    except IncompleteScan as exc:
+                        result.update(status='incomplete', legacy_sync='incomplete', legacy_error=str(exc),
+                                      legacy_failed_page=exc.page)
+                        logger.warning('[iot-sync] Incomplete inspection scan: %s', exc)
                     except Exception as exc:
                         result["legacy_sync"] = "error"
                         logger.exception("[iot-sync] Legacy sync failed (%s): %s", trigger, exc)
@@ -204,6 +200,10 @@ def run_iot_sync(trigger: str = "scheduler") -> dict[str, Any]:
             "status": result.get("status"),
             "trigger": trigger,
             "error": result.get("error"),
+            "failed_page": result.get("failed_page"),
+            "completed_through": result.get("completed_through"),
+            "legacy_error": result.get("legacy_error"),
+            "legacy_failed_page": result.get("legacy_failed_page"),
             "shot_sync": result.get("shot_sync"),
             "shot_sync_saved": result.get("shot_sync_saved"),
             "predict_monitor": result.get("predict_monitor"),
@@ -211,24 +211,6 @@ def run_iot_sync(trigger: str = "scheduler") -> dict[str, Any]:
             "finished_at": result["finished_at"],
         }
         _sync_lock.release()
-
-
-def _queue_predict_monitor(die: str, part_id: str, trigger: str) -> None:
-    """
-    Persist a one-off predict+monitor job for the part just saved by shot sync.
-
-    The outbox worker runs it outside the sync cycle, and the durable row
-    survives restarts. Independent of PREDICT_MONITOR_ENABLED.
-    """
-    try:
-        from services import predict_monitor_outbox
-
-        predict_monitor_outbox.enqueue(part_id, die, f"shot_sync:{trigger}")
-        logger.info("[iot-sync] Enqueued predict+monitor for die=%s part=%s", die, part_id)
-    except Exception:
-        logger.exception(
-            "[iot-sync] Failed to queue predict+monitor for die=%s part=%s", die, part_id
-        )
 
 
 def _ensure_scheduler_instance() -> BackgroundScheduler:

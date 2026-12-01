@@ -14,6 +14,8 @@ import pickle
 import hashlib
 import json
 from time import monotonic
+from urllib.parse import parse_qs, urlencode, urlsplit
+from .history_scan import IncompleteScan, scan_windows
 from datetime import date, datetime, timedelta, timezone
 import requests
 from .data_processing import process_data, store_quality_pred
@@ -121,67 +123,51 @@ def get_iot_data(token: str, data_path):
     """Poll overlapping pages; periodically revisit older shots for re-inspections."""
     global _last_full_scan
     headers = {"Authorization": f"Bearer {token}"}
-    max_pages = 50
+    path = urlsplit(data_path)
+    query = parse_qs(path.query)
+    start = datetime.fromisoformat(query['dateFrom'][0])
+    end = min(datetime.fromisoformat(query['dateTo'][0]), datetime.now(IST_TZ).replace(tzinfo=None, microsecond=0))
 
-    import re as _re
-
-    def fetch_page(page_num):
-        page_path = _re.sub(r"page=\d+", f"page={page_num}", data_path) if _re.search(r"page=\d+", data_path) else (data_path + f"&page={page_num}")
-        url = f"{BASE_URL}{page_path}"
-        print(url)
+    def fetch_page(lo, hi, page):
+        params = dict(query, dateFrom=lo.isoformat(), dateTo=hi.isoformat(), page=page)
+        url = f"{BASE_URL}{path.path}?{urlencode(params, doseq=True)}"
         resp = requests.get(url, headers=headers, timeout=IOT_DATA_TIMEOUT)
-        time_taken = resp.elapsed.total_seconds()
-        print(f"Time taken: {time_taken} seconds")
         resp.raise_for_status()
         return resp.json()
 
     full_scan = _last_full_scan is None or monotonic() - _last_full_scan >= 900
-    new_rows = []
+
+    def fingerprint(row):
+        return hashlib.sha256(json.dumps(
+            [row.get('part'), row.get('shot'), 'rejection' in row, row.get('rejection')],
+            sort_keys=True, separators=(',', ':')
+        ).encode()).digest()
+
+    def unchanged(rows):
+        return all(_snapshot_cache.get(_row_key(row)) == fingerprint(row) for row in rows)
+
     seen = set()
-    total_pages = 1
-
-    for page in range(1, max_pages + 1):
-        data = fetch_page(page)
-
-        if page == 1:
-            pagination = data.get("pagination") or {}
-            raw_total = pagination.get("totalPages") or pagination.get("total_pages") or pagination.get("lastPage") or 1
-            try:
-                total_pages = max(1, int(raw_total))
-            except (TypeError, ValueError):
-                total_pages = 1
-
-        rows = data.get("records") or []
-        page_unchanged = True
-        for row in rows:
-            key = _row_key(row)
-            if key in seen:
-                continue
-            seen.add(key)
-            fingerprint = hashlib.sha256(json.dumps(
-                [row.get('part'), row.get('shot'), 'rejection' in row, row.get('rejection')],
-                sort_keys=True, separators=(',', ':')
-            ).encode()).digest()
-            if _snapshot_cache.get(key) != fingerprint:
-                page_unchanged = False
-                new_rows.append((key, fingerprint, row))
-
-        if page >= total_pages or (page_unchanged and not full_scan):
-            break
+    try:
+        for through, rows in scan_windows(start, end, fetch_page, 'records',
+                                          stop_after=None if full_scan else unchanged):
+            for page, row in reversed(rows):
+                try:
+                    key, digest = _row_key(row), fingerprint(row)
+                    seen.add(key)
+                    if _snapshot_cache.get(key) != digest:
+                        process_data(row)
+                        _snapshot_cache[key] = digest
+                except Exception as exc:
+                    raise IncompleteScan(start, through, page, str(exc)) from exc
+            start = through
+    except IncompleteScan:
+        _last_full_scan = None  # the next poll must revisit older pages too
+        raise
 
     if full_scan:
         for key in _snapshot_cache.keys() - seen:
             del _snapshot_cache[key]
         _last_full_scan = monotonic()
-    for key, fingerprint, row in reversed(new_rows):
-        try:
-            process_data(row)
-            _snapshot_cache[key] = fingerprint
-        except Exception as e:
-            print(f"[defect_update] Error processing row: {e}")
-
-    if not new_rows:
-        print("[defect_update] No new rows to process (all already seen)")
 
 
 def get_latest_calibration(machine: str = None, die: str = None):

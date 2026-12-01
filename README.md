@@ -145,6 +145,25 @@ Used for:
 
 # Important Notes
 
+## Continuous shot sync
+
+The PLC poller stores `completed_through` in `data/shot_sync_state.json`. Keep
+that directory on persistent storage and use one scheduler process per feed.
+After a restart it resumes from the last completed window. At first startup it
+starts at plant midnight; when upgrading an old numeric checkpoint it starts
+at midnight on the day that file was last written. Both include an overlap.
+
+`IOT_SHOT_OVERLAP_SECONDS` (default **900**) is how far each poll looks back
+for late arrivals. Set it to cover the expected PLC publication delay. Rows
+published later than that can still require historical reconciliation.
+Changed parts, their parameters, and the prediction job commit together using
+the existing migration 008 outbox. Unchanged replays do not enqueue new jobs.
+
+If a window fails, `/api/iot/status` exposes `last_result.shot_sync` as
+`incomplete`, the failed page, the last completed timestamp and the error.
+The next poll retries automatically. If a single second exceeds the page cap,
+the poll stops at that window rather than advancing past unverified data.
+
 * Start backend BEFORE frontend.
 * Backend must run on port 8000.
 * Frontend expects backend APIs from:

@@ -8,19 +8,20 @@ def _connect():
     return psycopg2.connect(**DB_CONFIG)
 
 
+def enqueue_in_transaction(cur, id_part, id_die=None, trigger=None):
+    cur.execute(
+        """INSERT INTO rico.predict_monitor_job (id_part, id_die, trigger)
+           VALUES (%s, %s, %s) ON CONFLICT DO NOTHING""",
+        (str(id_part), id_die, trigger),
+    )
+    return cur.rowcount == 1
+
+
 def enqueue(id_part, id_die=None, trigger=None):
     conn = _connect()
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO rico.predict_monitor_job (id_part, id_die, trigger)
-                VALUES (%s, %s, %s)
-                ON CONFLICT DO NOTHING
-                """,
-                (str(id_part), id_die, trigger),
-            )
-            inserted = cur.rowcount == 1
+            inserted = enqueue_in_transaction(cur, id_part, id_die, trigger)
         conn.commit()
         return inserted
     finally:
