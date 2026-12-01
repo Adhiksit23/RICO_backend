@@ -215,23 +215,16 @@ def run_iot_sync(trigger: str = "scheduler") -> dict[str, Any]:
 
 def _queue_predict_monitor(die: str, part_id: str, trigger: str) -> None:
     """
-    Queue a one-off predict+monitor run for the part just saved by shot sync.
+    Persist a one-off predict+monitor job for the part just saved by shot sync.
 
-    Uses its own APScheduler job so model inference does not lengthen the sync
-    cycle. Independent of PREDICT_MONITOR_ENABLED (that flag controls the
-    interval timer only).
+    The outbox worker runs it outside the sync cycle, and the durable row
+    survives restarts. Independent of PREDICT_MONITOR_ENABLED.
     """
     try:
-        from services.predict_monitor_scheduler import run_predict_monitor_for_die
+        from services import predict_monitor_outbox
 
-        scheduler = _ensure_scheduler_instance()
-        scheduler.add_job(
-            run_predict_monitor_for_die,
-            id=f"rico_predict_monitor_{part_id}",
-            replace_existing=True,
-            kwargs={"die": die, "part_id": part_id, "trigger": f"shot_sync:{trigger}"},
-        )
-        logger.info("[iot-sync] Queued predict+monitor for die=%s part=%s", die, part_id)
+        predict_monitor_outbox.enqueue(part_id, die, f"shot_sync:{trigger}")
+        logger.info("[iot-sync] Enqueued predict+monitor for die=%s part=%s", die, part_id)
     except Exception:
         logger.exception(
             "[iot-sync] Failed to queue predict+monitor for die=%s part=%s", die, part_id

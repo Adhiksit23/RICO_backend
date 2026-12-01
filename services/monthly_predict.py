@@ -19,6 +19,8 @@ Rules:
 Usage:
     python -m services.monthly_predict --date 2026-11-03
     python -m services.monthly_predict --from 2026-06-27 --to 2026-11-16
+    python -m services.monthly_predict --missing
+    python -m services.monthly_predict --missing --dies S17,S18 --limit 100
 """
 from __future__ import annotations
 
@@ -259,7 +261,14 @@ def _monitor_counts(part_values: dict, calibration: dict) -> tuple[str, int, int
     return verdict, out_of_range, compared, len(MONITOR_PARAMS)
 
 
-def _predict_day(cur, conn, die: str, day: date, totals: dict) -> None:
+def _predict_day(
+    cur,
+    conn,
+    die: str,
+    day: date,
+    totals: dict,
+    parts: Optional[list[tuple]] = None,
+) -> None:
     calibration_id, used_earliest_fallback = _calibration_for(cur, die, day)
     if calibration_id is None:
         totals["days_no_calibration"] += 1
@@ -277,25 +286,26 @@ def _predict_day(cur, conn, die: str, day: date, totals: dict) -> None:
 
     calibration = _load_calibration(cur, calibration_id)
 
-    cur.execute(
-        """
-        SELECT id_part, id_die, id_machine, id_client, production_date, manufactored_on
-        FROM rico.part
-        WHERE production_date = %s AND id_die = %s
-        """,
-        (day, die),
-    )
-    parts = cur.fetchall()
+    if parts is None:
+        cur.execute(
+            """
+            SELECT id_part, id_die, id_machine, id_client, production_date, manufactored_on
+            FROM rico.part
+            WHERE production_date = %s AND id_die = %s
+            """,
+            (day, die),
+        )
+        parts = cur.fetchall()
     if not parts:
         return
 
-    cur.execute(
+    cur.executemany(
         """
         UPDATE rico.part
         SET id_calibration_used = %s
-        WHERE production_date = %s AND id_die = %s
+        WHERE id_part = %s
         """,
-        (calibration_id, day, die),
+        [(calibration_id, row[0]) for row in parts],
     )
 
     model_paths = {
@@ -508,6 +518,98 @@ def predict_date_range(
     return totals
 
 
+def predict_missing_parts(
+    limit: Optional[int] = None,
+    dies: Optional[list[str]] = None,
+) -> dict:
+    print("\n" + "=" * 80)
+    print("MISSING QUALITY PREDICTION BACKFILL")
+    print("=" * 80)
+    print(f"Dies: {', '.join(dies or DIE_LIST)}")
+    print(f"Limit: {limit or 'none'}")
+
+    print("\nConnecting to PostgreSQL...")
+    conn = psycopg2.connect(**DB_CONFIG)
+    cur = conn.cursor()
+    print("Database connection successful.")
+
+    query = """
+        SELECT p.id_part, p.id_die, p.id_machine, p.id_client,
+               p.production_date, p.manufactored_on
+        FROM rico.part p
+        WHERE p.enabled = TRUE
+          AND p.id_die IS NOT NULL
+          AND p.production_date IS NOT NULL
+          AND EXISTS (
+              SELECT 1 FROM rico.operating_parameter op
+              WHERE op.id_part = p.id_part
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM rico.part_quality_prediction q
+              WHERE q.id_part = p.id_part
+          )
+    """
+    params = []
+    if dies:
+        query += " AND p.id_die = ANY(%s)"
+        params.append(dies)
+    query += " ORDER BY p.production_date DESC, p.id_part"
+    if limit is not None:
+        query += " LIMIT %s"
+        params.append(limit)
+
+    try:
+        cur.execute(query, params)
+        rows = cur.fetchall()
+        groups: dict[tuple[str, date], list[tuple]] = {}
+        skipped_invalid = 0
+        for row in rows:
+            die, day = row[1], row[4]
+            if die is None or day is None:
+                skipped_invalid += 1
+                continue
+            groups.setdefault((die, day), []).append(row)
+
+        totals = {
+            "selected": len(rows),
+            "skipped_invalid": skipped_invalid,
+            "groups": len(groups),
+            "parts": 0,
+            "scored": 0,
+            "skipped_missing": 0,
+            "rows": 0,
+            "pass": 0,
+            "fail": 0,
+            "days_no_calibration": 0,
+            "days_earliest_calibration": 0,
+            "days_no_model": 0,
+            "_fallback_dies": set(),
+        }
+        print(f"Selected parts: {len(rows)} across {len(groups)} day/die groups")
+        for (die, day), part_rows in sorted(
+            groups.items(), key=lambda item: (item[0][1], item[0][0]), reverse=True
+        ):
+            _predict_day(cur, conn, die, day, totals, part_rows)
+    finally:
+        cur.close()
+        conn.close()
+        print("\nDatabase connection closed.")
+
+    print("\n" + "=" * 80)
+    print("MISSING PREDICTION BACKFILL COMPLETE")
+    print("=" * 80)
+    print(f"Parts selected:        {totals['selected']}")
+    print(f"Parts seen:            {totals['parts']}")
+    print(f"Parts scored:          {totals['scored']}")
+    print(f"Parts skipped (params):{totals['skipped_missing']}")
+    print(f"Prediction rows:       {totals['rows']}")
+    print(f"Monitor PASS:          {totals['pass']}")
+    print(f"Monitor FAIL:          {totals['fail']}")
+    print("=" * 80)
+
+    return totals
+
+
 def _refresh_monitor_day(cur, conn, die: str, day: date, totals: dict) -> None:
     """Rewrite the monitor columns of existing prediction rows for one day/die."""
     calibration_id, _ = _calibration_for(cur, die, day)
@@ -636,6 +738,9 @@ if __name__ == "__main__":
     args = sys.argv[1:]
     start = None
     end = None
+    missing = False
+    limit = None
+    dies = None
     index = 0
 
     while index < len(args):
@@ -649,14 +754,30 @@ if __name__ == "__main__":
         elif flag == "--date":
             start = end = args[index + 1]
             index += 2
+        elif flag == "--missing":
+            missing = True
+            index += 1
+        elif flag == "--limit":
+            limit = int(args[index + 1])
+            index += 2
+        elif flag == "--dies":
+            dies = [item.strip() for item in args[index + 1].split(",") if item.strip()]
+            index += 2
         else:
             raise SystemExit(f"unknown argument: {flag}")
 
-    if start is None:
-        raise SystemExit(
-            "usage:\n"
-            "  python -m services.monthly_predict --from YYYY-MM-DD --to YYYY-MM-DD\n"
-            "  python -m services.monthly_predict --date YYYY-MM-DD"
-        )
-
-    predict_date_range(start, end or start)
+    if missing:
+        if start is not None or end is not None:
+            raise SystemExit("--missing cannot be combined with --from/--to/--date")
+        predict_missing_parts(limit=limit, dies=dies)
+    else:
+        if limit is not None or dies is not None:
+            raise SystemExit("--limit/--dies require --missing")
+        if start is None:
+            raise SystemExit(
+                "usage:\n"
+                "  python -m services.monthly_predict --from YYYY-MM-DD --to YYYY-MM-DD\n"
+                "  python -m services.monthly_predict --date YYYY-MM-DD\n"
+                "  python -m services.monthly_predict --missing [--dies S17,S18] [--limit 100]"
+            )
+        predict_date_range(start, end or start)
