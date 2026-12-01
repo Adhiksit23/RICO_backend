@@ -659,7 +659,6 @@ def fetch_part_defect_comparisons(
                     SELECT id_part, defect_type
                     FROM rico.part_quality
                     WHERE enabled IS TRUE AND id_part = ANY(%s)
-                      AND COALESCE(enabled, TRUE) = TRUE
                       AND defect_type IS NOT NULL
                       AND BTRIM(defect_type) <> ''
                       AND UPPER(defect_type) NOT LIKE 'PLC_COMM%%';
@@ -827,7 +826,7 @@ def fetch_part_defect_comparisons(
                     other_flag = "1" if (has_actual_defect and not matched_any_target) else "0"
 
                     recorded_data = DefectRecordedMap(
-                        ok="DEFECT" if has_actual_defect else "OK",
+                        ok="DEFECT" if has_actual_defect else (part_st or "UNKNOWN").strip().upper(),
                         blow_hole=bh_flag,
                         non_filling=nf_flag,
                         porosity=po_flag,
@@ -1020,8 +1019,11 @@ def compute_prediction_accuracy(
             unscanned_count += 1
             continue
 
+        verdict = str(r.recorded.ok).strip().upper()
+        if verdict not in ("OK", "NG", "DEFECT"):
+            continue  # Scanned, but no completed inspection or active defect to evaluate.
         total_parts_evaluated += 1
-        rec_ok = str(r.recorded.ok).strip().upper() == "OK"
+        rec_ok = verdict == "OK"
         pred_ok = pred_verdict_str == "OK"
 
         if rec_ok:
