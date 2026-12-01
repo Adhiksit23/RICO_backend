@@ -348,8 +348,7 @@ def process_data_shot(data: dict) -> Optional[tuple[str, str]]:
                 manufactored_on = EXCLUDED.manufactored_on,
                 enabled = TRUE,
                 shot_number = EXCLUDED.shot_number,
-                production_date = EXCLUDED.production_date,
-                status = EXCLUDED.status
+                production_date = EXCLUDED.production_date
             """,
             (
                 part_id,

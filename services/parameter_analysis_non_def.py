@@ -59,7 +59,7 @@ def fetch_defective_part_parameters(conn, die, machine_id=None, date_from=DATE_F
             op.recomended_upper_tolerance
         FROM part_quality pq
         JOIN operating_parameter op ON op.id_part = pq.id_part
-        WHERE pq.id_die = %s
+        WHERE pq.enabled IS TRUE AND pq.id_die = %s
           AND pq.manufactored_on >= %s
           AND pq.manufactored_on <  COALESCE(%s::timestamptz, now())
     """
@@ -74,7 +74,7 @@ def fetch_defective_part_parameters(conn, die, machine_id=None, date_from=DATE_F
 def fetch_good_part_parameters(conn, die, machine_id=None, date_from=DATE_FROM, date_to=DATE_TO):
     """
     One row per (non-defective part, parameter). A part is non-defective when it has no
-    part_quality row other than PLC communication entries.
+    active part_quality row.
     """
     query = r"""
         SELECT
@@ -96,7 +96,7 @@ def fetch_good_part_parameters(conn, die, machine_id=None, date_from=DATE_FROM, 
           AND NOT EXISTS (
               SELECT 1 FROM part_quality pq
               WHERE pq.id_part = p.id_part
-                AND (pq.defect_type LIKE 'PLC\_COMM%%') IS NOT TRUE
+                AND pq.enabled IS TRUE
           )
     """
     params = [die, date_from, date_to]

@@ -481,7 +481,7 @@ def fetch_part_defect_comparisons(
                     """
                     SELECT id_part, defect_type
                     FROM rico.part_quality
-                    WHERE id_part = ANY(%s);
+                    WHERE enabled IS TRUE AND id_part = ANY(%s);
                     """,
                     (part_ids,),
                 )
@@ -627,7 +627,7 @@ def fetch_part_defect_comparisons(
                         return "1" if any(target in a.replace("-", "").replace("_", "") for a in act_list) else "0"
 
                     recorded_data = DefectRecordedMap(
-                        ok="DEFECT" if has_actual_defect else "OK",
+                        ok="DEFECT" if has_actual_defect else (part_st or "UNKNOWN").strip().upper(),
                         blow_hole=check_actual("blow_hole"),
                         non_filling=check_actual("non_filling"),
                         porosity=check_actual("porosity"),
@@ -794,14 +794,18 @@ def compute_prediction_accuracy(
     audit_rows: List[AccuracyPartAuditRow] = []
 
     # Confusion matrix counters across all parts
-    total_parts_evaluated = len(part_defect_records)
+    total_parts_evaluated = 0
     actual_ok_count = 0
     actual_ng_count = 0
     true_ok_count = 0
     true_ng_count = 0
 
     for r in part_defect_records:
-        rec_ok = str(r.recorded.ok).strip().upper() == "OK"
+        verdict = str(r.recorded.ok).strip().upper()
+        if verdict not in ("OK", "NG", "DEFECT"):
+            continue  # No completed inspection or active defect to evaluate.
+        total_parts_evaluated += 1
+        rec_ok = verdict == "OK"
         pred_ok = str(r.predicted.ok).strip().upper() == "OK"
 
         if rec_ok:
@@ -1178,7 +1182,7 @@ def lookup_part_dossier(query_str: str) -> Dict[str, Any]:
 
             # 1. Actual recorded defects from rico.part_quality
             cur.execute(
-                "SELECT defect_type FROM rico.part_quality WHERE id_part = %s;",
+                "SELECT defect_type FROM rico.part_quality WHERE enabled IS TRUE AND id_part = %s;",
                 (pid,),
             )
             actual_defects = [str(r[0]) for r in cur.fetchall() if r[0]]
@@ -1284,8 +1288,8 @@ def lookup_part_dossier(query_str: str) -> Dict[str, Any]:
                     },
                 },
                 "plant_inspection": {
-                    "verdict": "DEFECT" if has_actual_defect else "OK",
-                    "defects": actual_defects if actual_defects else ["OK (Passed)"],
+                    "verdict": "DEFECT" if has_actual_defect else (p_status or "UNKNOWN").strip().upper(),
+                    "defects": actual_defects or (["OK (Passed)"] if (p_status or "").strip().upper() == "OK" else []),
                 },
                 "parameters": params_dict,
             }

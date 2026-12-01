@@ -138,7 +138,7 @@ def run(scope):
         print("== Pulling defective parts for S14 from part_quality ==")
         base = pd.read_sql(
             f"SELECT {', '.join(PART_QUALITY_COLS)} FROM part_quality "
-            f"WHERE id_die = %s ORDER BY id_part",
+            f"WHERE enabled IS TRUE AND id_die = %s ORDER BY id_part",
             conn, params=(DIE,))
         print(f"  defective parts: {len(base)}")
     else:
@@ -147,7 +147,7 @@ def run(scope):
             f"""
             SELECT p.{', p.'.join(PART_COLS)}, pq.{', pq.'.join(ACTUAL_COLS)}
             FROM part p
-            LEFT JOIN part_quality pq ON pq.id_part = p.id_part
+            LEFT JOIN part_quality pq ON pq.id_part = p.id_part AND pq.enabled IS TRUE
             WHERE p.id_die = %s
             ORDER BY p.id_part
             """, conn, params=(DIE,))

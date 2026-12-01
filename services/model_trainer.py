@@ -186,7 +186,7 @@ def main(machine_id, die):
 
     #Parts with defects:
     cur.execute(
-    "SELECT id_part, defect_type FROM part_quality WHERE id_die = %s AND id_machine = %s",(die, machine_id),)
+    "SELECT id_part, defect_type FROM part_quality WHERE enabled IS TRUE AND id_die = %s AND id_machine = %s",(die, machine_id),)
     rows_defects = cur.fetchall()
 
     def normalize_defect(name):

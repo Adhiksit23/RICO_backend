@@ -108,7 +108,7 @@ def main(machine_id, die, start_date=None, end_date=None):
     df.columns.name = None
     df = df.reset_index()   
 
-    cur.execute("SELECT id_part FROM part_quality WHERE id_die = %s", (die,)) 
+    cur.execute("SELECT id_part FROM part_quality WHERE enabled IS TRUE AND id_die = %s", (die,))
     existing_ids = {row[0] for row in cur.fetchall()}
 
     conn.close()

@@ -42,7 +42,7 @@ TARGET_DEFECTS = [
     "Chipoff",
 ]
 
-TARGET_DEFECT_FILTER_SQL = "pq.defect_type ~* 'non[- _]?filling|pre[- _]?filling|blow[- _]?hole|porosity|shrinkage|chip[- _]?off|crack'"
+TARGET_DEFECT_FILTER_SQL = "pq.enabled IS TRUE AND pq.defect_type ~* 'non[- _]?filling|pre[- _]?filling|blow[- _]?hole|porosity|shrinkage|chip[- _]?off|crack'"
 
 # Production day runs 06:00 -> 06:00 IST (same convention as shot/traceability production_date).
 # Parts made 00:00-05:59 IST belong to the previous production day.

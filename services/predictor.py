@@ -11,18 +11,18 @@ except: os.system("pip install xgboost -q"); from xgboost import XGBClassifier
 warnings.filterwarnings("ignore")
 import psycopg2
 import pickle
+import hashlib
+import json
+from time import monotonic
 from datetime import date, datetime, timedelta, timezone
 import requests
 from .data_processing import process_data, store_quality_pred
 import os
 from .config import DB_CONFIG, IOT_BASE_URL, IOT_USERNAME, IOT_PASSWORD, IOT_AUTH_TIMEOUT, IOT_DATA_TIMEOUT, IOT_AUTH_PATH
 
-# Cache to track last read position for batch IoT data
-_last_read_shot_number = None
-_last_read_serial_no = None
-_last_read_timestamp = None
-_last_seen_page = 1
-_last_seen_key = None
+# The historical endpoint returns current snapshots, sorted by shot, not by inspection update.
+_snapshot_cache = {}
+_last_full_scan = None
 
 BASE_URL = f"{IOT_BASE_URL}"
 
@@ -86,7 +86,7 @@ PARAM_MAPPING = {
 
 def update_date_path() -> str:
     prod_day = (datetime.now(IST_TZ) - timedelta(hours=6)).date()
-    date_from = prod_day.strftime("%Y-%m-%dT06:00:00")
+    date_from = (prod_day - timedelta(days=1)).strftime("%Y-%m-%dT06:00:00")
     date_to = (prod_day + timedelta(days=1)).strftime("%Y-%m-%dT06:00:00")
     data_path = f"/v1/reports/report/historical?dateFrom={date_from}&dateTo={date_to}&page=1&pageSize={PAGE_SIZE}&partCategory=HPDC&clean=1"
     return data_path
@@ -114,24 +114,12 @@ def _row_key(row):
     shot_num = row.get("shot", {}).get("number")
     serial_no = row.get("serialNo")
     ts = row.get("shot", {}).get("recordedAt") or row.get("__pr_final_scan_at") or row.get("__pr_first_scan_at")
-    return (str(ts), str(serial_no), int(shot_num) if shot_num is not None else -1)
-
-
-def _set_last_seen(key):
-    global _last_seen_key, _last_read_shot_number, _last_read_serial_no, _last_read_timestamp, _last_seen_page
-    _last_seen_key = key
-    if key is not None:
-        _last_read_timestamp, _last_read_serial_no, _last_read_shot_number = key
-    _last_seen_page = 1
+    return (row.get('part', {}).get('id'), ts, serial_no, shot_num)
 
 
 def get_iot_data(token: str, data_path):
-    """GET traceability reports and process every row newer than the cursor.
-
-    Rows are newest-first. Scans from page 1 until the last seen row is found,
-    collecting all newer rows across page boundaries, then processes them
-    oldest-to-newest.
-    """
+    """Poll overlapping pages; periodically revisit older shots for re-inspections."""
+    global _last_full_scan
     headers = {"Authorization": f"Bearer {token}"}
     max_pages = 50
 
@@ -147,18 +135,13 @@ def get_iot_data(token: str, data_path):
         resp.raise_for_status()
         return resp.json()
 
-    cursor = _last_seen_key
+    full_scan = _last_full_scan is None or monotonic() - _last_full_scan >= 900
     new_rows = []
     seen = set()
-    found = False
     total_pages = 1
 
     for page in range(1, max_pages + 1):
-        try:
-            data = fetch_page(page)
-        except Exception as e:
-            print(f"[defect_update] Error fetching page {page}: {e}")
-            break
+        data = fetch_page(page)
 
         if page == 1:
             pagination = data.get("pagination") or {}
@@ -169,35 +152,33 @@ def get_iot_data(token: str, data_path):
                 total_pages = 1
 
         rows = data.get("records") or []
+        page_unchanged = True
         for row in rows:
             key = _row_key(row)
-            if cursor is not None and key == cursor:
-                found = True
-                break
             if key in seen:
                 continue
             seen.add(key)
-            new_rows.append(row)
+            fingerprint = hashlib.sha256(json.dumps(
+                [row.get('part'), row.get('shot'), 'rejection' in row, row.get('rejection')],
+                sort_keys=True, separators=(',', ':')
+            ).encode()).digest()
+            if _snapshot_cache.get(key) != fingerprint:
+                page_unchanged = False
+                new_rows.append((key, fingerprint, row))
 
-        if found:
+        if page >= total_pages or (page_unchanged and not full_scan):
             break
-        if page >= total_pages:
-            break
 
-    if cursor is not None and not found:
-        print(f"[defect_update] Last seen row not found within {max_pages} pages; processed {len(new_rows)} rows")
-
-    last_success_key = cursor
-    for row in reversed(new_rows):
-        key = _row_key(row)
+    if full_scan:
+        for key in _snapshot_cache.keys() - seen:
+            del _snapshot_cache[key]
+        _last_full_scan = monotonic()
+    for key, fingerprint, row in reversed(new_rows):
         try:
             process_data(row)
-            last_success_key = key
+            _snapshot_cache[key] = fingerprint
         except Exception as e:
             print(f"[defect_update] Error processing row: {e}")
-
-    if last_success_key != cursor:
-        _set_last_seen(last_success_key)
 
     if not new_rows:
         print("[defect_update] No new rows to process (all already seen)")
