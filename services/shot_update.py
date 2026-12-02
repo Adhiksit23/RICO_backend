@@ -6,7 +6,8 @@ from __future__ import annotations
 
 import json
 import logging
-import re
+from collections import OrderedDict
+from hashlib import sha256
 from datetime import datetime, date, timedelta, timezone
 from pathlib import Path
 from typing import Optional
@@ -18,14 +19,16 @@ import requests
 from services.config import (
     DB_CONFIG,
     IOT_AUTH_TIMEOUT,
-    IOT_BASE_URL,
     IOT_DATA_BASE_URL,
     IOT_DATA_TIMEOUT,
     IOT_MACHINE_IP,
+    IOT_SHOT_OVERLAP_SECONDS,
     IOT_SHOT_PASSWORD,
     IOT_SHOT_USERNAME,
     IOT_AUTH_PATH_SHOT
 )
+from services.history_scan import IncompleteScan, scan_windows
+from services.predict_monitor_outbox import enqueue_in_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -36,39 +39,41 @@ DIE_LIST = ["S14", "S16", "S17", "S18"]
 
 SHIFT_CODE = "all"
 LIMIT = "100"
-PAGE = "1"
 SHOT_RESULT = "all"
-PAGE_SIZE = "100"
 PRODUCTION_DAY_OFFSET = timedelta(hours=6)
 
 STATE_FILE = Path(__file__).resolve().parent.parent / "data" / "shot_sync_state.json"
-_last_synced_shot_key = None
+IST = timezone(timedelta(hours=5, minutes=30))
+# A speed-up for the overlap only. SQL remains idempotent after cache loss.
+_committed_snapshots = OrderedDict()
 
 
-def _load_last_synced_shot_key():
-    global _last_synced_shot_key
+def _save_position(field, stamp):
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix('.tmp')
+    tmp.write_text(json.dumps({field: stamp.isoformat()}), encoding='utf-8')
+    tmp.replace(STATE_FILE)
+
+
+def _scan_position(now):
     try:
-        payload = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        raw = payload.get("last_synced_shot_key")
-        if raw is not None:
-            _last_synced_shot_key = int(raw)
-    except (OSError, ValueError, TypeError):
-        pass
-    return _last_synced_shot_key
-
-
-def _save_last_synced_shot_key(key):
-    global _last_synced_shot_key
-    if key is None:
-        return
-    _last_synced_shot_key = key
-    try:
-        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        STATE_FILE.write_text(
-            json.dumps({"last_synced_shot_key": str(key)}), encoding="utf-8"
-        )
-    except OSError:
-        logger.exception("[shot_update] Could not persist last synced shot key")
+        state = json.loads(STATE_FILE.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        anchor = now
+    else:
+        for field in ('completed_through', 'resume_from'):
+            if field in state:
+                stamp = datetime.fromisoformat(state[field])
+                if stamp.tzinfo is None or stamp > now:
+                    raise ValueError('invalid shot sync timestamp')
+                return stamp.astimezone(IST), field == 'completed_through'
+        if 'last_synced_shot_key' not in state:
+            raise ValueError('unrecognized shot sync state')
+        # The old key has no year. Replay the day the old poll last saved it.
+        anchor = min(now, datetime.fromtimestamp(STATE_FILE.stat().st_mtime, IST))
+    start = anchor.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(seconds=IOT_SHOT_OVERLAP_SECONDS)
+    _save_position('resume_from', start)  # pin first-run boundary across outages
+    return start, False
 
 names_UOM = {
     'accel_point': 'mm',
@@ -140,18 +145,14 @@ PARAM_LIST = [
     "slide_temp_s1",
 ]
 
-def update_date_path_shot() -> str:
-    """Build PLC history query path for today's shots."""
-    date_from =  date.today().strftime("%Y-%m-%dT00:00:00")
-    date_to = (date.today() + timedelta(days=1)).strftime("%Y-%m-%dT00:00:00")
-
+def update_date_path_shot(start, end, page) -> str:
     query = urlencode(
         {
             "ip": IOT_MACHINE_IP,
-            "from": date_from,
-            "to": date_to,
+            "from": start.strftime('%Y-%m-%dT%H:%M:%S'),
+            "to": end.strftime('%Y-%m-%dT%H:%M:%S'),
             "limit": LIMIT,
-            "page": PAGE,
+            "page": page,
             "shift": SHIFT_CODE,
             "shotResult": SHOT_RESULT,
         }
@@ -182,23 +183,16 @@ def get_auth_token_shot() -> str:
     return token
 
 
-def get_iot_data_shot(token: str, data_path: str) -> list[tuple[str, str]]:
-    """GET PLC readings and persist every shot newer than the last synced shot.
-
-    Rows are newest-first. Scans from page 1 until it reaches rows already
-    synced, collecting all newer rows across page boundaries, then processes
-    them oldest-to-newest.
-    """
-    logger.info("[shot_update] Fetching %s", f"{IOT_DATA_BASE_URL}{data_path}")
+def get_iot_data_shot(token: str, *, trigger='scheduler', now=None) -> list[tuple[str, str]]:
+    """Checkpoint completed time windows, never individual shot IDs."""
+    end = (now or datetime.now(IST)).astimezone(IST).replace(microsecond=0)
+    position, completed = _scan_position(end)
+    checkpoint = position if completed else None
+    start = position - timedelta(seconds=IOT_SHOT_OVERLAP_SECONDS) if completed else position
     headers = {"Authorization": f"Bearer {token}"}
-    max_pages = 50
 
-    def fetch_page(page_num):
-        page_path = (
-            re.sub(r"page=\d+", f"page={page_num}", data_path)
-            if re.search(r"page=\d+", data_path)
-            else data_path + f"&page={page_num}"
-        )
+    def fetch_page(lo, hi, page):
+        page_path = update_date_path_shot(lo, hi, page)
         resp = requests.get(
             f"{IOT_DATA_BASE_URL}{page_path}",
             headers=headers,
@@ -207,77 +201,29 @@ def get_iot_data_shot(token: str, data_path: str) -> list[tuple[str, str]]:
         resp.raise_for_status()
         return resp.json()
 
-    cursor = _load_last_synced_shot_key()
-    new_rows = []
-    seen = set()
-    found = False
-
-    for page in range(1, max_pages + 1):
-        try:
-            data = fetch_page(page)
-        except Exception:
-            logger.exception("[shot_update] Error fetching page %s", page)
-            break
-
-        rows = data.get("data") or []
-        if not rows:
-            break
-
-        pagination = data.get("pagination") or data.get("meta") or {}
-        has_next = pagination.get("hasNextPage")
-        if has_next is None:
-            has_next = pagination.get("has_next_page")
-        raw_total = (
-            pagination.get("totalPages")
-            or pagination.get("total_pages")
-            or pagination.get("lastPage")
-        )
-        try:
-            total_pages = int(raw_total) if raw_total is not None else None
-        except (TypeError, ValueError):
-            total_pages = None
-
-        for row in rows:
-            try:
-                key = int(build_part_id(row))
-            except (KeyError, TypeError, ValueError):
-                logger.warning("[shot_update] Skipping row without a usable shot id")
-                continue
-            if cursor is not None and key <= cursor:
-                found = True
-                break
-            if key in seen:
-                continue
-            seen.add(key)
-            new_rows.append((key, row))
-
-        if found:
-            break
-        if has_next is False or (total_pages is not None and page >= total_pages):
-            break
-
-    if cursor is not None and not found:
-        logger.warning(
-            "[shot_update] Last synced shot not found within %s pages; processed %s rows",
-            max_pages, len(new_rows),
-        )
-
     saved = []
-    last_success_key = cursor
-    for key, row in reversed(new_rows):
-        result = process_data_shot(row)
-        if result:
-            saved.append(result)
-            if last_success_key is None or key > last_success_key:
-                last_success_key = key
-
-    if last_success_key != cursor:
-        _save_last_synced_shot_key(last_success_key)
-
-    logger.info(
-        "[shot_update] Saved %s of %s newer shot rows (last key %s)",
-        len(saved), len(new_rows), last_success_key,
-    )
+    try:
+        while start < end:
+            hi = min(start + timedelta(hours=6), end)
+            for through, rows in scan_windows(start, hi, fetch_page, 'data'):
+                for page, row in reversed(rows):
+                    try:
+                        result = process_data_shot(row, trigger=trigger)
+                    except Exception as exc:
+                        raise IncompleteScan(start, through, page, str(exc)) from exc
+                    if result:
+                        saved.append(result)
+                if checkpoint is None or through > checkpoint:
+                    try:
+                        _save_position('completed_through', through)
+                    except OSError as exc:
+                        raise IncompleteScan(start, through, None, f'checkpoint write failed: {exc}') from exc
+                    checkpoint = through
+                start = through
+    except IncompleteScan as exc:
+        exc.checkpoint = checkpoint.isoformat() if checkpoint else None
+        exc.saved = len(saved)
+        raise
     return saved
 
 
@@ -298,9 +244,9 @@ def build_part_id(row: dict) -> str:
     return f"{prefix}{machine_digit}{int(row['shot_number']):04d}"
 
 
-def process_data_shot(data: dict) -> Optional[tuple[str, str]]:
+def process_data_shot(data: dict, *, trigger='scheduler') -> Optional[tuple[str, str]]:
     """Upsert the shot part; return ``(id_die, id_part)`` when a part was saved."""
-    id_die = data.get("die_name")
+    id_die = data["die_name"]
     logger.info("[shot_update] die_name=%s", id_die)
     if id_die not in DIE_LIST:
         return None
@@ -311,6 +257,9 @@ def process_data_shot(data: dict) -> Optional[tuple[str, str]]:
         return None
 
     part_id = build_part_id(data)
+    digest = sha256(json.dumps(data, sort_keys=True, separators=(',', ':')).encode()).digest()
+    if _committed_snapshots.get(part_id) == digest:
+        return None
     shot_number = int(data["shot_number"])
     date_ist = date_processing(data["recorded_at"])
     production_date = derive_production_date(data, date_ist)
@@ -348,8 +297,11 @@ def process_data_shot(data: dict) -> Optional[tuple[str, str]]:
                 manufactored_on = EXCLUDED.manufactored_on,
                 enabled = TRUE,
                 shot_number = EXCLUDED.shot_number,
-                production_date = EXCLUDED.production_date,
-                status = EXCLUDED.status
+                production_date = EXCLUDED.production_date
+            WHERE (part.id_die, part.id_client, part.id_machine, part.manufactored_on,
+                   part.enabled, part.shot_number, part.production_date)
+                IS DISTINCT FROM (EXCLUDED.id_die, EXCLUDED.id_client, EXCLUDED.id_machine,
+                   EXCLUDED.manufactored_on, TRUE, EXCLUDED.shot_number, EXCLUDED.production_date)
             """,
             (
                 part_id,
@@ -365,6 +317,7 @@ def process_data_shot(data: dict) -> Optional[tuple[str, str]]:
             ),
         )
 
+        changed = cur.rowcount > 0
         for param, val in data.items():
             if param not in PARAM_LIST:
                 continue
@@ -387,6 +340,10 @@ def process_data_shot(data: dict) -> Optional[tuple[str, str]]:
                     enabled = TRUE,
                     value = EXCLUDED.value,
                     updated_at = EXCLUDED.updated_at
+                WHERE (operating_parameter.id_die, operating_parameter.id_client,
+                       operating_parameter.id_machine, operating_parameter.enabled, operating_parameter.value)
+                    IS DISTINCT FROM (EXCLUDED.id_die, EXCLUDED.id_client,
+                       EXCLUDED.id_machine, TRUE, EXCLUDED.value)
                 """,
                 (
                     part_id,
@@ -404,9 +361,15 @@ def process_data_shot(data: dict) -> Optional[tuple[str, str]]:
                 ),
             )
 
+            changed |= cur.rowcount > 0
+        if changed:
+            enqueue_in_transaction(cur, part_id, id_die, f'shot_sync:{trigger}')
         conn.commit()
-        logger.info("[shot_update] Saved part %s", part_id)
-        return id_die, part_id
+        _committed_snapshots[part_id] = digest
+        _committed_snapshots.move_to_end(part_id)
+        if len(_committed_snapshots) > 8192:
+            _committed_snapshots.popitem(last=False)
+        return (id_die, part_id) if changed else None
     except Exception:
         conn.rollback()
         raise

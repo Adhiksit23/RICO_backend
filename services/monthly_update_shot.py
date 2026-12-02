@@ -3,6 +3,7 @@ import psycopg2
 import sys
 import calendar
 from datetime import date, datetime, timezone, timedelta
+from services.inspection import store_inspection
 
 from services.config import (
     DB_CONFIG,
@@ -397,85 +398,6 @@ def ensure_identity_columns(cur):
 # DATABASE STORAGE
 # ============================================================
 
-def store_defect(
-    cur,
-    row,
-    date_ist,
-    id_client,
-    id_machine,
-    part_id=None,
-):
-    """
-    Insert/update defect information for a part.
-    """
-
-    rejection = row.get("rejection") or {}
-
-    defect = rejection.get("reason")
-    category = rejection.get("category")
-    zone = rejection.get("zone")
-    sub_zone = rejection.get("subZone")
-    view = rejection.get("view")
-
-    part_id = part_id if part_id is not None else row["part"]["id"]
-    id_die = row["part"]["die"]
-    now = datetime.now()
-
-    cur.execute(
-        """
-        INSERT INTO part_quality (
-            id_part,
-            id_die,
-            id_client,
-            created_at,
-            updated_at,
-            enabled,
-            category,
-            zone,
-            sub_zone,
-            view,
-            id_machine,
-            defect_type,
-            manufactored_on
-        )
-        VALUES (
-            %s, %s, %s, %s, %s,
-            %s, %s, %s, %s, %s,
-            %s, %s, %s
-        )
-
-        ON CONFLICT (id_part)
-        DO UPDATE SET
-            id_die = EXCLUDED.id_die,
-            id_client = EXCLUDED.id_client,
-            updated_at = EXCLUDED.updated_at,
-            enabled = TRUE,
-            category = EXCLUDED.category,
-            zone = EXCLUDED.zone,
-            sub_zone = EXCLUDED.sub_zone,
-            view = EXCLUDED.view,
-            id_machine = EXCLUDED.id_machine,
-            defect_type = EXCLUDED.defect_type,
-            manufactored_on = EXCLUDED.manufactored_on
-        """,
-        (
-            part_id,
-            id_die,
-            id_client,
-            now,
-            now,
-            True,
-            category,
-            zone,
-            sub_zone,
-            view,
-            id_machine,
-            defect,
-            date_ist
-        )
-    )
-
-
 def process_data(
     data,
     cur,
@@ -496,11 +418,7 @@ def process_data(
     part = data.get("part") or {}
     
 
-    parameters = shot.get("parameters")
-
-    if parameters is None:
-        print("[SKIP] Missing Parameters ")
-        return False
+    parameters = shot.get("parameters") or {}
 
     part_id = part.get("id")
 
@@ -539,11 +457,6 @@ def process_data(
         recorded_stamp
     )
 
-    customer_qr = part.get("customerQr") or {}
-    print(f"Customer QR for {part_id} is {customer_qr}")
-
-    part_status = part.get("status") or "in_progress"
-
     try:
         shot_number = int(shot.get("number"))
     except (TypeError, ValueError):
@@ -570,57 +483,7 @@ def process_data(
     # PART
     # --------------------------------------------------------
 
-    cur.execute(
-        """
-        INSERT INTO part (
-            id_part,
-            id_die,
-            id_client,
-            id_machine,
-            manufactored_on,
-            created_at,
-            updated_at,
-            enabled,
-            customer_qr,
-            shot_number,
-            production_date,
-            status
-        )
-        VALUES (
-            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
-        )
-
-        ON CONFLICT (id_part)
-        DO UPDATE SET
-            id_part = EXCLUDED.id_part,
-            id_die = EXCLUDED.id_die,
-            id_client = EXCLUDED.id_client,
-            id_machine = EXCLUDED.id_machine,
-            manufactored_on = EXCLUDED.manufactored_on,
-            updated_at = EXCLUDED.updated_at,
-            enabled = TRUE,
-            customer_qr = COALESCE(NULLIF(EXCLUDED.customer_qr, ''), rico.part.customer_qr),
-            shot_number = EXCLUDED.shot_number,
-            production_date = EXCLUDED.production_date,
-            status = EXCLUDED.status
-
-
-        """,
-        (
-            part_id,
-            id_die,
-            id_client,
-            id_machine,
-            date_ist,
-            datetime.now(),
-            datetime.now(),
-            True,
-            customer_qr,
-            shot_number,
-            production_date,
-            part_status,
-        )
-    )
+    store_inspection(cur, data, part_id, id_client, id_machine, date_ist, shot_number, production_date)
 
     # --------------------------------------------------------
     # OPERATING PARAMETERS
@@ -685,27 +548,6 @@ def process_data(
                 date_ist,
                 datetime.now(),
             )
-        )
-
-    # --------------------------------------------------------
-    # DEFECT
-    # --------------------------------------------------------
-
-    rejection = data.get("rejection") or {}
-
-    if rejection.get("reason") is not None:
-
-        print(
-            f"Defect: {rejection.get('reason')}"
-        )
-
-        store_defect(
-            cur,
-            data,
-            date_ist,
-            id_client,
-            id_machine,
-            part_id=part_id,
         )
 
     return True

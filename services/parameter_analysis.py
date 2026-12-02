@@ -58,7 +58,7 @@ def fetch_defective_part_parameters(conn, die, machine_id=None, date_from=DATE_F
             op.recomended_upper_tolerance
         FROM part_quality pq
         JOIN operating_parameter op ON op.id_part = pq.id_part
-        WHERE pq.id_die = %s
+        WHERE pq.enabled IS TRUE AND pq.id_die = %s
           AND pq.manufactored_on >= %s
           AND pq.manufactored_on <  COALESCE(%s::timestamptz, now())
     """
