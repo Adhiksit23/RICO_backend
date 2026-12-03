@@ -10,8 +10,10 @@ from fastapi import APIRouter, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 
 from services.report_service import (
+    REPORT_DEFAULT_PAGE_SIZE,
     ReportPreviewResponse,
     fetch_available_report_months,
+    generate_report_csv_stream,
     generate_report_excel_workbook,
     get_report_preview_data,
 )
@@ -66,10 +68,17 @@ def get_report_preview(
     start_date: Optional[str] = Query(None, description="Custom period start date (YYYY-MM-DD)"),
     end_date: Optional[str] = Query(None, description="Custom period end date (YYYY-MM-DD)"),
     limit: Optional[int] = Query(None, ge=1, description="Max parts to preview in table"),
+    search: Optional[str] = Query(None, description="Full-period search across serial, QR, status, prescription, die"),
+    recorded_status: str = Query("ALL", description="ALL | OK | DEFECT | IN_PROGRESS | PENDING | OVERDUE | PRELIMINARY_DEFECT | UNKNOWN"),
+    predicted_status: str = Query("ALL", description="ALL | OK | DEFECT | NOT_SCANNED"),
+    defect_category: str = Query("ALL", description="ALL | blow_hole | non_filling | porosity | shrinkage | chip_off | crack | other"),
+    page: int = Query(1, ge=1, description="1-based page number for full-period table preview"),
+    page_size: int = Query(REPORT_DEFAULT_PAGE_SIZE, ge=1, le=2000, description="Rows per page"),
+    include_full_history: bool = Query(False, description="Include full prescription history across all dates"),
 ):
     """
     Get paginated/structured report preview data (JSON) for tabular UI viewing.
-    Scoped to 1 month (max 31 days) to ensure reliable load times.
+    Filters and search run across the COMPLETE selected period before paginating.
     """
     c = _clean_str(client, "All")
     m = _clean_str(machine, "All")
@@ -78,6 +87,13 @@ def get_report_preview(
     s = _clean_opt(start_date)
     e = _clean_opt(end_date)
     lim = _clean_int(limit)
+    q = _clean_opt(search)
+    rec_st = _clean_str(recorded_status, "ALL")
+    pred_st = _clean_str(predicted_status, "ALL")
+    def_cat = _clean_str(defect_category, "ALL")
+    pg = _clean_int(page) or 1
+    pg_sz = _clean_int(page_size) or REPORT_DEFAULT_PAGE_SIZE
+    full_hist = bool(include_full_history) if not hasattr(include_full_history, "default") else bool(include_full_history.default)
 
     try:
         data = get_report_preview_data(
@@ -88,6 +104,13 @@ def get_report_preview(
             start_date=s,
             end_date=e,
             limit=lim,
+            search=q,
+            recorded_status=rec_st,
+            predicted_status=pred_st,
+            defect_category=def_cat,
+            page=pg,
+            page_size=pg_sz,
+            include_full_history=full_hist,
         )
         return data
     except Exception as exc:
@@ -103,14 +126,20 @@ def export_report_excel(
     client: str = Query("All", description="Target client name or 'All'"),
     machine: str = Query("All", description="Target machine name/id or 'All'"),
     die: str = Query("All", description="Target die name or 'All'"),
-    period: str = Query("last_month", description="Period filter: YYYY-MM, today, last_7_days, last_month, custom (<=31 days)"),
+    period: str = Query("last_month", description="Period filter: all, ytd, YYYY-MM, today, last_7_days, last_month, custom"),
     start_date: Optional[str] = Query(None, description="Custom period start date (YYYY-MM-DD)"),
     end_date: Optional[str] = Query(None, description="Custom period end date (YYYY-MM-DD)"),
     limit: Optional[int] = Query(None, ge=1, description="Max parts to export"),
+    format: str = Query("xlsx", description="Export format: 'xlsx' (4-sheet workbook) or 'csv' (streaming part-wise CSV)"),
+    include_full_history: bool = Query(True, description="Include complete prescription history in Sheet 1"),
+    search: Optional[str] = Query(None, description="Optional search filter"),
+    recorded_status: str = Query("ALL", description="Optional recorded status filter"),
+    predicted_status: str = Query("ALL", description="Optional predicted status filter"),
+    defect_category: str = Query("ALL", description="Optional defect category filter"),
 ):
     """
-    Generate and stream a production-grade 4-sheet Excel spreadsheet (.xlsx).
-    Scoped to 1 month (<=31 days) and capped at safe export volume.
+    Generate and stream either a 4-sheet Excel workbook (.xlsx) or an unlimited
+    part-wise CSV (.csv), supporting multi-month and complete-history exports.
     """
     c = _clean_str(client, "All")
     m = _clean_str(machine, "All")
@@ -119,8 +148,41 @@ def export_report_excel(
     s = _clean_opt(start_date)
     e = _clean_opt(end_date)
     lim = _clean_int(limit)
+    fmt = _clean_str(format, "xlsx").strip().lower()
+    full_hist = bool(include_full_history) if not hasattr(include_full_history, "default") else bool(include_full_history.default)
+    q = _clean_opt(search)
+    rec_st = _clean_str(recorded_status, "ALL")
+    pred_st = _clean_str(predicted_status, "ALL")
+    def_cat = _clean_str(defect_category, "ALL")
 
     try:
+        date_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
+        safe_die = d if d and d != "All" else "Summary"
+
+        if fmt == "csv":
+            csv_stream = generate_report_csv_stream(
+                client=c,
+                machine=m,
+                die=d,
+                period=p,
+                start_date=s,
+                end_date=e,
+                limit=lim,
+                recorded_status=rec_st,
+                predicted_status=pred_st,
+                defect_category=def_cat,
+                search=q,
+            )
+            filename = f"RICO_Part_Data_{safe_die}_{date_tag}.csv"
+            return StreamingResponse(
+                csv_stream,
+                media_type="text/csv; charset=utf-8",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{filename}"',
+                    "Access-Control-Expose-Headers": "Content-Disposition",
+                },
+            )
+
         excel_stream = generate_report_excel_workbook(
             client=c,
             machine=m,
@@ -129,10 +191,13 @@ def export_report_excel(
             start_date=s,
             end_date=e,
             limit=lim,
+            include_full_history=full_hist,
+            recorded_status=rec_st,
+            predicted_status=pred_st,
+            defect_category=def_cat,
+            search=q,
         )
 
-        date_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
-        safe_die = d if d and d != "All" else "Summary"
         filename = f"RICO_Quality_Report_{safe_die}_{date_tag}.xlsx"
 
         return StreamingResponse(
@@ -149,10 +214,10 @@ def export_report_excel(
             detail=str(val_exc),
         ) from val_exc
     except Exception as exc:
-        logger.exception("[/api/reports/export] Failed to generate Excel report: %s", exc)
+        logger.exception("[/api/reports/export] Failed to generate report: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to export Excel report: {str(exc)}",
+            detail=f"Failed to export report: {str(exc)}",
         ) from exc
 
 
